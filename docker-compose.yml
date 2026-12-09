@@ -1,0 +1,28 @@
+services:
+  einvoice:
+    build: .
+    image: eu-einvoice-validator:latest
+    container_name: eu-einvoice-validator
+    ports:
+      - "127.0.0.1:3310:8000"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_PATH: /app/data/einvoice.sqlite
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

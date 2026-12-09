@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}{{ status_code }} · {{ title }} — EuroInvoice Shield{% endblock %}
+{% block content %}
+<section class="rule-hero error-hero">
+  <div class="container">
+    <p class="rule-id mono">HTTP {{ status_code }}</p>
+    <h1 class="rule-title">{{ title }}</h1>
+    <p class="lede">{{ message }}</p>
+    <p class="error-actions"><a class="btn btn-primary" href="/">Open the validator</a> <a class="btn btn-ghost" href="/rules">Browse rules</a></p>
+  </div>
+</section>
+{% endblock %}

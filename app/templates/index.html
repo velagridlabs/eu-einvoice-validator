@@ -1,0 +1,285 @@
+{% extends "base.html" %}
+{% set pass_pref = ["BR-CO-10", "BR-CO-15", "BR-S-09", "BR-CO-14", "BR-CO-16", "IBAN-MOD97", "VAT-FMT-01", "BR-DE-15", "XR-LEITWEG-01", "BIC-FMT-01"] %}
+{% macro diag_list(result) %}
+  {% set issues = result.errors + result.warnings %}
+  {% if issues %}
+  <ul class="diag-list">
+    {% for issue in issues %}
+    <li class="diag diag-{{ issue.severity }}">
+      <a class="diag-id mono" href="{{ issue.url }}">{{ issue.rule_id }}</a>
+      <span class="diag-msg">{{ issue.message }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <ul class="pass-grid" aria-label="Rules passed">
+    {% for rid in pass_pref if rid in result.passed_rules %}{% if loop.index <= 9 %}
+    <li><a class="pass-chip mono" href="/rules/{{ rid }}">{{ rid }}</a></li>
+    {% endif %}{% endfor %}
+  </ul>
+  {% endif %}
+{% endmacro %}
+{% macro tab_attrs(id, result, offset) -%}
+data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result.status }}" data-offset="{{ offset }}" data-profile="{{ result.detected_profile or 'Rejected' }}" data-checks="{{ result.checks_passed }}" data-ms="{{ result.elapsed_ms }}" data-doc-id="{{ result.document.id if result.document else '—' }}" data-doc-amount="{{ ((result.document.currency or '') ~ ' ' ~ (result.document.payable or '')) if result.document else '' }}"
+{%- endmacro %}
+
+{% block content %}
+{% set active_scenario = (scenarios | selectattr("id", "equalto", active) | list | first) if not user_result else none %}
+{% set cur_result = user_result if user_result else active_scenario.result %}
+{% set cur_offset = user_offset if user_result else active_scenario.offset %}
+{% set cur_class = user_status_class if user_result else active_scenario.status_class %}
+
+<section class="hero" id="validator">
+  <div class="container hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>EN 16931 · 2026 mandates</p>
+      <h1>Validate EU <span class="nowrap">e-invoices</span> before they bounce</h1>
+      <p class="lede">XRechnung, Factur-X, KSeF, Veri*factu — checked to the cent.</p>
+
+      <form class="validator card" id="validator-form" action="/validate" method="post" enctype="multipart/form-data">
+        <input type="hidden" name="profile" value="auto">
+        <div class="dropzone" data-dropzone>
+          <label class="visually-hidden" for="xml-input">Invoice XML</label>
+          <textarea id="xml-input" name="xml" spellcheck="false" autocomplete="off" placeholder="Paste invoice XML or drop a file here   ( / )">{{ xml_value }}</textarea>
+          <div class="dz-overlay" aria-hidden="true">Drop .xml</div>
+        </div>
+        <div class="validator-row">
+          <label class="btn btn-ghost file-btn">
+            <input class="visually-hidden" id="file-input" type="file" name="file" accept=".xml,application/xml,text/xml">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3m0 0L6.5 6.5M10 3l3.5 3.5M3.5 13v2.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span data-file-name>Upload</span>
+          </label>
+          <button class="btn btn-primary btn-validate" type="submit" data-validate>Validate XML</button>
+        </div>
+        <div class="sample-row">
+          <span class="sample-label">Try</span>
+          {% for s in scenarios %}
+          <a class="chip" href="/?sample={{ s.id }}#validator" data-sample="{{ s.id }}">{{ s.sample.standard }}</a>
+          {% endfor %}
+          <span class="sample-note mono">≤ 1 MB · not stored</span>
+        </div>
+      </form>
+    </div>
+
+    <div class="sandbox" data-sandbox aria-label="Live compliance sandbox">
+      <div class="sb-bar">
+        <span class="sb-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="sb-path mono">POST /api/v1/validate</span>
+        <span class="synthetic mono">SYNTHETIC EXAMPLE</span>
+      </div>
+      <div class="sb-tabs" role="tablist" aria-label="Scenarios">
+        {% for s in scenarios %}
+        <button class="sb-tab {{ s.status_class }}" type="button" role="tab" id="tab-{{ s.id }}" aria-controls="sb-{{ s.id }}" aria-selected="{{ 'true' if (not user_result and s.id == active) else 'false' }}" {{ tab_attrs(s.id, s.result, s.offset) }}>
+          <span class="tab-dot" aria-hidden="true"></span>{{ s.label }}
+        </button>
+        {% endfor %}
+        <button class="sb-tab {{ user_status_class }}" type="button" role="tab" id="tab-user" aria-controls="sb-user" aria-selected="{{ 'true' if user_result else 'false' }}" data-user-tab {% if user_result %}{{ tab_attrs('user', user_result, user_offset) }}{% else %}data-target="sb-user" hidden{% endif %}>
+          <span class="tab-dot" aria-hidden="true"></span>Your file
+        </button>
+      </div>
+
+      <div class="sb-instrument">
+        <div class="gauge-wrap">
+          <svg class="gauge" viewBox="0 0 220 124" aria-hidden="true">
+            <path class="gauge-track" d="M20 112a90 90 0 0 1 180 0" pathLength="100"/>
+            <path class="gauge-arc {{ cur_class }}" data-gauge-arc d="M20 112a90 90 0 0 1 180 0" pathLength="100" stroke-dasharray="100 100" stroke-dashoffset="{{ cur_offset }}"/>
+            <path class="gauge-ticks" d="M20 112a90 90 0 0 1 180 0" pathLength="100"/>
+          </svg>
+          <div class="gauge-readout">
+            <span class="gauge-score" data-gauge-score>{{ cur_result.score }}</span><span class="gauge-max">/100</span>
+          </div>
+        </div>
+        <dl class="sb-meta">
+          <div><dt>Status</dt><dd><span class="status-pill {{ cur_class }}" data-status-pill>{{ cur_result.status }}</span></dd></div>
+          <div><dt>Profile</dt><dd class="profile-pill" data-out="profile">{{ cur_result.detected_profile or 'Rejected' }}</dd></div>
+          <div><dt>Invoice</dt><dd class="mono stack"><span data-out="doc-id">{{ cur_result.document.id if cur_result.document else '—' }}</span><span class="sub" data-out="doc-amount">{{ ((cur_result.document.currency or '') ~ ' ' ~ (cur_result.document.payable or '')) if cur_result.document else '' }}</span></dd></div>
+          <div><dt>Checks</dt><dd class="mono stack"><span><span data-out="checks">{{ cur_result.checks_passed }}</span> passed</span><span class="sub"><span data-out="ms">{{ cur_result.elapsed_ms }}</span> ms</span></dd></div>
+        </dl>
+      </div>
+
+      <div class="sb-panels">
+        {% for s in scenarios %}
+        <div class="sb-panel" id="sb-{{ s.id }}" role="tabpanel" aria-labelledby="tab-{{ s.id }}" {% if user_result or s.id != active %}hidden{% endif %}>
+          {{ diag_list(s.result) }}
+        </div>
+        {% endfor %}
+        <div class="sb-panel" id="sb-user" role="tabpanel" aria-labelledby="tab-user" data-user-panel {% if not user_result %}hidden{% endif %}>
+          {% if user_result %}{{ diag_list(user_result) }}{% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section clusters reveal" id="rules">
+  <div class="container">
+    <div class="section-head">
+      <h2>Four rule clusters, one engine</h2>
+      <p class="section-sub">{{ rule_count }} deterministic checks, each with a fix-it page.</p>
+    </div>
+    <div class="cluster-grid">
+      <article class="cluster card c-structure">
+        <div class="cluster-top">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v4h4 M9 11h6 M9 14h6 M9 17h4"/></svg>
+          <span class="count mono">{{ grouped.structure | length }} rules</span>
+        </div>
+        <h3>Structure &amp; BTs</h3>
+        <div class="bt-row mono"><span>BT-1</span><span>BT-2</span><span>BT-5</span><span>BT-81</span></div>
+      </article>
+      <article class="cluster card c-math">
+        <div class="cluster-top">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 5H7l5 7-5 7h10"/></svg>
+          <span class="count mono">{{ grouped.math | length }} rules</span>
+        </div>
+        <h3>Decimal VAT math</h3>
+        <div class="equation mono"><span>1151.00</span><span class="op">+</span><span>230.20</span><span class="op">=</span><span class="eq-ok">1381.20</span></div>
+      </article>
+      <article class="cluster card c-ids">
+        <div class="cluster-top">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z M8 10v4 M11 10v4 M13.5 10v4 M16 10v4"/></svg>
+          <span class="count mono">{{ grouped.identifiers | length }} rules</span>
+        </div>
+        <h3>Checksums</h3>
+        <div class="token-row mono"><span>IBAN mod-97</span><span>NIP mod-11</span><span>NIF</span></div>
+      </article>
+      <article class="cluster card c-national">
+        <div class="cluster-top">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/></svg>
+          <span class="count mono">{{ grouped.national | length }} rules</span>
+        </div>
+        <h3>National profiles</h3>
+        <div class="country-row mono"><span>DE</span><span>FR</span><span>PL</span><span>ES</span></div>
+      </article>
+    </div>
+
+    <details class="catalog card">
+      <summary><span>Browse all {{ rule_count }} rules</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></summary>
+      <div class="catalog-body">
+        {% for key, rules in grouped.items() %}
+        <h4 class="catalog-cluster">{{ clusters[key] }}</h4>
+        <table class="catalog-table">
+          <tbody>
+          {% for r in rules %}
+            <tr>
+              <td class="mono"><a href="/rules/{{ r.id }}">{{ r.id }}</a></td>
+              <td>{{ r.title }}</td>
+              <td><span class="sev sev-{{ r.severity }}">{{ r.severity }}</span></td>
+              <td class="scope">{{ r.scopes | join(' · ') }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% endfor %}
+      </div>
+    </details>
+  </div>
+</section>
+
+<section class="section dark reveal" id="api">
+  <div class="container api-grid">
+    <div class="api-copy">
+      <h2>Same engine, one POST away</h2>
+      <p class="section-sub">Call it from CI, ERP exports or checkout webhooks.</p>
+      <ul class="endpoint-list mono">
+        <li><span class="verb verb-post">POST</span>/api/v1/validate</li>
+        <li><span class="verb">GET</span>/api/v1/rules</li>
+        <li><span class="verb">GET</span>/api/v1/samples</li>
+      </ul>
+    </div>
+    <div class="playground" data-playground>
+      <div class="pg-bar">
+        <div class="pg-tabs" role="tablist" aria-label="Code samples">
+          <button class="pg-tab" type="button" role="tab" aria-selected="true" aria-controls="pg-curl" id="pgt-curl">cURL</button>
+          <button class="pg-tab" type="button" role="tab" aria-selected="false" aria-controls="pg-python" id="pgt-python">Python</button>
+          <button class="pg-tab" type="button" role="tab" aria-selected="false" aria-controls="pg-json" id="pgt-json">Live JSON</button>
+        </div>
+        <div class="pg-actions">
+          <span class="pg-badge mono" data-pg-badge>ready</span>
+          <button class="btn btn-dark-ghost btn-sm" type="button" data-copy>Copy</button>
+          <button class="btn btn-run btn-sm" type="button" data-run>▶ Run Live</button>
+        </div>
+      </div>
+      <pre class="pg-code" id="pg-curl" role="tabpanel" aria-labelledby="pgt-curl"><code><span class="t-cmd">curl</span> -X POST {{ base_url }}/api/v1/validate \
+  -H <span class="t-str">'Content-Type: application/xml'</span> \
+  --data-binary @facturx-broken.xml</code></pre>
+      <pre class="pg-code" id="pg-python" role="tabpanel" aria-labelledby="pgt-python" hidden><code><span class="t-cmd">import</span> httpx
+
+xml = open(<span class="t-str">"facturx-broken.xml"</span>).read()
+r = httpx.post(<span class="t-str">"{{ base_url }}/api/v1/validate"</span>,
+               json={<span class="t-str">"xml"</span>: xml, <span class="t-str">"profile"</span>: <span class="t-str">"auto"</span>})
+report = r.json()
+print(report[<span class="t-str">"status"</span>], report[<span class="t-str">"score"</span>])
+<span class="t-cmd">for</span> err <span class="t-cmd">in</span> report[<span class="t-str">"errors"</span>]:
+    print(err[<span class="t-str">"rule_id"</span>], err[<span class="t-str">"message"</span>])</code></pre>
+      <pre class="pg-code pg-json" id="pg-json" role="tabpanel" aria-labelledby="pgt-json" hidden><code data-pg-json>{{ scenarios[1].result | tojson(indent=2) }}</code></pre>
+    </div>
+  </div>
+</section>
+
+<section class="section compare reveal" id="pro">
+  <div class="container compare-grid">
+    <div class="compare-col">
+      <div class="section-head section-head-left">
+        <h2>Lighter than a legacy gateway</h2>
+        <p class="section-sub">Validate before you transmit. Keep your ERP and channel.</p>
+      </div>
+      <div class="table-wrap card">
+        <table class="compare-table">
+          <thead>
+            <tr><th scope="col"><span class="visually-hidden">Criterion</span></th><th scope="col" class="us">EuroInvoice Shield</th><th scope="col">EDI gateway</th><th scope="col">Manual review</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Setup</th><td class="us">One API call</td><td>Onboarding project</td><td>Spreadsheet</td></tr>
+            <tr><th scope="row">Pricing</th><td class="us">Free tier</td><td>Annual contract</td><td>Staff hours</td></tr>
+            <tr><th scope="row">VAT math</th><td class="us">Exact Decimal</td><td>Varies</td><td>Error-prone</td></tr>
+            <tr><th scope="row">Feedback</th><td class="us">Rule ID + fix</td><td>Rejection code</td><td>Days later</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="lead card">
+      <h3>Pro API &amp; Bridge access</h3>
+      <ol class="steps">
+        <li><span class="step-n mono">1</span>API key in one day</li>
+        <li><span class="step-n mono">2</span>Connect Stripe or WooCommerce</li>
+        <li><span class="step-n mono">3</span>Every invoice checked pre-send</li>
+      </ol>
+      {% if lead_state == "ok" %}<p class="form-flash ok" role="status">Thanks, you're on the list.</p>{% elif lead_state == "invalid" %}<p class="form-flash err" role="alert">Check the email address.</p>{% endif %}
+      <form class="lead-form" action="/api/v1/leads" method="post" data-lead-form novalidate>
+        <div class="field">
+          <label for="lead-email">Work email</label>
+          <input id="lead-email" name="email" type="email" required maxlength="254" autocomplete="email" placeholder="ap@company.eu">
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="lead-interest">Interest</label>
+            <select id="lead-interest" name="interest">
+              <option value="pro_api">Pro API</option>
+              <option value="stripe_bridge">Stripe bridge</option>
+              <option value="woocommerce_bridge">WooCommerce bridge</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="lead-volume">Invoices/month</label>
+            <select id="lead-volume" name="volume">
+              <option value="lt100">&lt;100</option>
+              <option value="100-1k">100–1k</option>
+              <option value="1k-10k">1k–10k</option>
+              <option value="10k+">10k+</option>
+            </select>
+          </div>
+        </div>
+        <div class="hp" aria-hidden="true">
+          <label for="lead-website">Website</label>
+          <input id="lead-website" name="website" type="text" tabindex="-1" autocomplete="off">
+        </div>
+        <input type="hidden" name="source" value="homepage">
+        <button class="btn btn-primary btn-block" type="submit">Request access</button>
+        <p class="micro" data-lead-msg role="status">No card. Reply within one business day.</p>
+      </form>
+    </div>
+  </div>
+</section>
+{% endblock %}

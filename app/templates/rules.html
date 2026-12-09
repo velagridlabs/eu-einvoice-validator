@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}EN 16931, XRechnung, Factur-X &amp; KSeF rule reference — EuroInvoice Shield{% endblock %}
+{% block description %}All {{ rule_count }} validation rules with triggers, fixes and broken-vs-fixed XML for EN 16931, XRechnung, Factur-X, KSeF FA(2), Facturae and Veri*factu.{% endblock %}
+{% block body_class %}page-rules{% endblock %}
+{% block content %}
+<section class="rule-hero">
+  <div class="container">
+    <nav class="crumbs mono" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><span aria-current="page">Rules</span></nav>
+    <h1 class="rule-title">Rule reference</h1>
+    <p class="lede">{{ rule_count }} checks. Each page shows the trigger, the fix and an XML diff.</p>
+  </div>
+</section>
+<section class="section">
+  <div class="container rules-index">
+    {% for key, rules in grouped.items() %}
+    <div class="rules-group">
+      <h2>{{ clusters[key] }} <span class="count mono">{{ rules | length }}</span></h2>
+      <ul class="rule-cards">
+        {% for r in rules %}
+        <li>
+          <a class="rule-card card" href="/rules/{{ r.id }}">
+            <span class="rule-card-top"><span class="mono rule-card-id">{{ r.id }}</span><span class="sev sev-{{ r.severity }}">{{ r.severity }}</span></span>
+            <span class="rule-card-title">{{ r.title }}</span>
+            <span class="rule-card-scope">{{ r.scopes | join(' · ') }}</span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

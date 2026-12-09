@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}EuroInvoice Shield — EU e-invoice validator{% endblock %}</title>
+  <meta name="description" content="{% block description %}Validate XRechnung, ZUGFeRD, Factur-X, KSeF FA(2), Facturae and Veri*factu e-invoices against EN 16931 with exact Decimal math and XXE-safe parsing.{% endblock %}">
+  {% if canonical_url %}<link rel="canonical" href="{{ canonical_url }}">{% endif %}
+  <meta name="theme-color" content="#2563EB">
+  <meta property="og:title" content="{{ self.title() }}">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="{{ static_url('favicon.svg') }}" type="image/svg+xml">
+  <link rel="preload" href="{{ static_url('fonts/plus-jakarta-sans-latin-800-normal.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="{{ static_url('fonts/ibm-plex-sans-latin-400-normal.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{{ static_url('styles.css') }}">
+  <script src="{{ static_url('app.js') }}" defer></script>
+</head>
+<body class="{% block body_class %}{% endblock %}">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-row">
+      <a class="brand" href="/" aria-label="EuroInvoice Shield home">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M16 3 27 7v8.5c0 6.6-4.6 11.6-11 13.5C9.6 27.1 5 22.1 5 15.5V7z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+          <path d="M10.5 12h11M10.5 16h11M10.5 20h7M16 9.5v13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".45"/>
+          <path d="m17.6 19.4 1.9 1.9 3.6-3.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="brand-name">EuroInvoice Shield</span>
+        <span class="brand-by">by VelaGrid</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="/#validator">Validator</a>
+        <a href="/rules">Rules</a>
+        <a href="/#api">API</a>
+        <a href="/#pro">Pro</a>
+      </nav>
+      <a class="btn btn-primary btn-sm header-cta" href="/#pro">Get API access</a>
+    </div>
+  </header>
+  <main id="main">
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <span class="footer-brand">EuroInvoice Shield · VelaGrid</span>
+      <nav class="footer-nav" aria-label="Footer">
+        <a href="/rules">Rule reference</a>
+        <a href="/docs">API docs</a>
+        <a href="/llms.txt">llms.txt</a>
+      </nav>
+      <span class="footer-note">Samples are synthetic. Not legal advice.</span>
+    </div>
+  </footer>
+</body>
+</html>

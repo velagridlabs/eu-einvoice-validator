@@ -1,0 +1,30 @@
+# BEGIN EINVOICE VELAGRID MANAGED SITE
+# EuroInvoice Shield (eu-einvoice-validator) — append to the shared hel1 Caddyfile
+# (/opt/deckme/deploy/Caddyfile) and keep every other managed block untouched.
+# einvoice.velagridlabs.com is a proxied Cloudflare A record → 2.29.4.93, zone SSL mode Full (strict);
+# Caddy obtains a Let's Encrypt certificate over HTTP-01 through the proxy, like velagridlabs.com.
+# Upstream container eu-einvoice-validator:8000 must be attached to the deploy_default network.
+einvoice.velagridlabs.com {
+	# Trust CF-Connecting-IP only when the connection arrives from Cloudflare edge ranges.
+	@direct not remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+	request_header @direct -CF-Connecting-IP
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	# App caps request bodies at ~1.5 MiB (1 MiB XML + JSON/multipart overhead) and answers 413 itself.
+	request_body {
+		max_size 2MB
+	}
+
+	# The app sets CSP, nosniff, frame and cache headers per route; do not override them here.
+	reverse_proxy eu-einvoice-validator:8000 {
+		header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
+		header_up X-Real-IP {remote_host}
+	}
+}
+# END EINVOICE VELAGRID MANAGED SITE

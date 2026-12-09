@@ -78,7 +78,8 @@ VERIFACTU_VALID = """<?xml version="1.0" encoding="UTF-8"?>
 @pytest.fixture
 def make_client():
     def _make(**overrides) -> TestClient:
-        settings = Settings(public_base_url="https://einvoice.test", database_path=":memory:", ip_hash_salt="test-salt", **overrides)
+        base = {"public_base_url": "https://einvoice.test", "database_path": ":memory:", "ip_hash_salt": "test-salt"}
+        settings = Settings(**{**base, **overrides})
         app = create_app(settings=settings, db=Database(":memory:"), rate_limiter=TokenBucketRateLimiter())
         return TestClient(app)
 

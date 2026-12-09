@@ -1,3 +1,4 @@
+# Local / standalone run. On hel1 also apply docker-compose.prod.yml (joins Caddy's deploy_default network).
 services:
   einvoice:
     build: .
@@ -12,6 +13,7 @@ services:
         required: false
     environment:
       DATABASE_PATH: /app/data/einvoice.sqlite
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://einvoice.velagridlabs.com}
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -21,6 +23,12 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     logging:
       driver: json-file
       options:

@@ -254,3 +254,68 @@ def test_api_404_is_json(client):
 def test_gitignore_excludes_runtime_data():
     gitignore = (Path(__file__).resolve().parent.parent / ".gitignore").read_text()
     assert ".venv" in gitignore and "data/" in gitignore
+
+
+# --------------------------------------------------------------------------- production domain & deployment
+
+
+PROD = "https://einvoice.velagridlabs.com"
+
+
+def test_default_public_base_url_is_production(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    assert Settings.from_env().public_base_url == PROD
+    monkeypatch.setenv("PUBLIC_BASE_URL", PROD + "/")
+    assert Settings.from_env().public_base_url == PROD
+
+
+def test_production_urls_in_seo_surfaces(make_client):
+    c = make_client(public_base_url=PROD)
+    home = c.get("/").text
+    assert f'<link rel="canonical" href="{PROD}/">' in home
+    assert f'<meta property="og:url" content="{PROD}/">' in home
+    assert f"{PROD}/api/v1/validate" in home
+    assert f"Sitemap: {PROD}/sitemap.xml" in c.get("/robots.txt").text
+    sitemap = c.get("/sitemap.xml").text
+    assert f"<loc>{PROD}/</loc>" in sitemap and f"<loc>{PROD}/rules/BR-CO-15</loc>" in sitemap
+    llms = c.get("/llms.txt").text
+    assert f"Canonical site: {PROD}/" in llms and f"({PROD}/rules/BR-CO-15)" in llms
+    for body in (home, sitemap, llms):
+        assert "deckme" not in body and "example.com" not in body and "localhost" not in body
+
+
+def test_healthz_liveness(client):
+    r = client.get("/healthz")
+    assert r.status_code == 200 and r.text == "ok\n" and r.headers["cache-control"] == "no-store"
+    assert client.head("/healthz").status_code == 200
+
+
+def test_cors_allows_only_configured_origin(make_client):
+    c = make_client(public_base_url=PROD)
+    ok = c.options("/api/v1/validate", headers={"Origin": PROD, "Access-Control-Request-Method": "POST",
+                                                "Access-Control-Request-Headers": "content-type"})
+    assert ok.status_code == 200 and ok.headers["access-control-allow-origin"] == PROD
+    assert "access-control-allow-credentials" not in ok.headers
+    bad = c.get("/api/v1/health", headers={"Origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in bad.headers
+
+
+def test_trusted_hosts_enforced_when_configured(make_client):
+    c = make_client(allowed_hosts=("einvoice.velagridlabs.com", "localhost", "127.0.0.1"))
+    assert c.get("/healthz", headers={"Host": "einvoice.velagridlabs.com"}).status_code == 200
+    assert c.get("/healthz", headers={"Host": "127.0.0.1:8000"}).status_code == 200
+    assert c.get("/healthz", headers={"Host": "attacker.example"}).status_code == 400
+
+
+def test_repo_has_no_stale_domains():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    files = [p for p in root.rglob("*") if p.is_file() and p.suffix in {".py", ".html", ".md", ".yml", ".txt", ".example", ".js", ""}
+             and not any(part in {".git", ".venv", "data", "__pycache__", ".pytest_cache"} for part in p.parts)
+             and p.name != "test_api_web.py"]
+    for p in files:
+        text = p.read_text("utf-8", errors="ignore")
+        assert "deckme.io" not in text and "einvoice.example.com" not in text, p

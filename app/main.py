@@ -17,6 +17,8 @@ from xml.sax.saxutils import escape as xml_escape
 import jinja2
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -235,6 +237,16 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Accept"],
+        allow_credentials=False,
+        max_age=600,
+    )
+    if cfg.allowed_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(cfg.allowed_hosts))
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -311,6 +323,11 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         return api_error(422, "Request validation failed.", issues=[e.get("msg", "") for e in exc.errors()])
 
     # ----------------------------------------------------------------- API
+
+    @app.api_route("/healthz", methods=["GET", "HEAD"], include_in_schema=False)
+    async def healthz() -> PlainTextResponse:
+        """Cheap liveness probe for Docker / reverse proxy (no DB, no templates)."""
+        return PlainTextResponse("ok\n", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/health")
     async def health() -> dict[str, Any]:
@@ -489,6 +506,13 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "> XXE-safe, deterministic validator for European B2B e-invoices: EN 16931 UBL 2.1 and CII, "
             "XRechnung 3.0, ZUGFeRD 2.x, Factur-X 1.0, Polish KSeF FA(2), Spanish Facturae and Veri*factu. "
             "Exact Decimal VAT math, IBAN mod-97, BIC, EU VAT ID, NIP mod-11 and NIF/CIF checks.",
+            "",
+            f"Canonical site: {base}/",
+            "",
+            "## Pages",
+            f"- [Validator]({base}/): paste or upload an e-invoice XML and get a scored report",
+            f"- [Rule reference]({base}/rules): every check with its EN 16931 / national source",
+            f"- [Sitemap]({base}/sitemap.xml)",
             "",
             "## API",
             f"- [Health]({base}/api/v1/health): status, rule count, supported profiles",

@@ -1,0 +1,17 @@
+# hel1 production overlay: Caddy (deploy-caddy-1) reaches the app as eu-einvoice-validator:8000
+# over the shared external deploy_default network.
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+services:
+  einvoice:
+    environment:
+      PUBLIC_BASE_URL: https://einvoice.velagridlabs.com
+      TRUST_PROXY_HEADERS: "true"
+      ALLOWED_HOSTS: einvoice.velagridlabs.com,localhost,127.0.0.1
+      CORS_ALLOWED_ORIGINS: https://einvoice.velagridlabs.com
+    networks:
+      - default
+      - deploy_default
+
+networks:
+  deploy_default:
+    external: true

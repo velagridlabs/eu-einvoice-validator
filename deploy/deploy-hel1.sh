@@ -30,8 +30,25 @@ echo "==> Wait for container health"
 ssh "$HOST" 'for i in $(seq 1 30); do s=$(docker inspect -f "{{.State.Health.Status}}" eu-einvoice-validator 2>/dev/null || echo none); [ "$s" = healthy ] && { echo healthy; exit 0; }; sleep 2; done; echo "not healthy: $s"; exit 1'
 ssh "$HOST" 'curl -fsS http://127.0.0.1:3310/healthz'
 
-echo "==> Install Caddy site block (only if missing), validate, reload"
-ssh "$HOST" "grep -q 'BEGIN EINVOICE VELAGRID MANAGED SITE' '$CADDYFILE' || { cp -a '$CADDYFILE' '$CADDYFILE.bak.\$(date +%Y%m%d%H%M%S)'; printf '\n' >> '$CADDYFILE'; cat '$REMOTE_DIR/deploy/Caddyfile.einvoice' >> '$CADDYFILE'; }
+echo "==> Install Caddy site block (only if missing): backup, validate candidate, write IN PLACE, reload"
+# The Caddyfile is bind-mounted (single file) into the Caddy container: never mv/sed -i it (new inode
+# breaks the mount). Build a candidate, validate it inside the container, then overwrite with `cat >`.
+ssh "$HOST" "set -euo pipefail
+  if grep -q 'BEGIN EINVOICE VELAGRID MANAGED SITE' '$CADDYFILE'; then
+    echo 'Caddy block already present; skipping edit'
+  else
+    ts=\$(date +%Y%m%d%H%M%S)
+    cp -a '$CADDYFILE' '$CADDYFILE.bak.'\$ts
+    cand=\$(mktemp)
+    { cat '$CADDYFILE'; printf '\\n'; cat '$REMOTE_DIR/deploy/Caddyfile.einvoice'; } > \$cand
+    docker cp \$cand '$CADDY_CONTAINER':/tmp/Caddyfile.candidate
+    docker exec '$CADDY_CONTAINER' caddy validate --config /tmp/Caddyfile.candidate --adapter caddyfile
+    inode_before=\$(stat -c %i '$CADDYFILE')
+    cat \$cand > '$CADDYFILE'
+    [ \"\$(stat -c %i '$CADDYFILE')\" = \"\$inode_before\" ] || { echo 'inode changed!' >&2; exit 1; }
+    rm -f \$cand; docker exec '$CADDY_CONTAINER' rm -f /tmp/Caddyfile.candidate
+    echo \"backup: $CADDYFILE.bak.\$ts\"
+  fi
   docker exec '$CADDY_CONTAINER' caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
   docker exec '$CADDY_CONTAINER' caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile"
 

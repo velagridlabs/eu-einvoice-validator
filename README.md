@@ -18,7 +18,7 @@ a pSEO rule reference. Design spec: [`DESIGN.md`](DESIGN.md).
 
 Core rules: mandatory BTs (BT-1/2/3/5/24/27/44/81, BR-CO-26), exact `Decimal` math with ±0.01 tolerance and
 ROUND_HALF_UP (`CALC-LINE-01`, `BR-CO-10/13/14/15/16`, `BR-S-09`), EU VAT ID format + check digits
-(DE, FR, PL, IT, ES), IBAN mod-97, BIC ISO 9362. The full catalog (50 rules) is at `GET /api/v1/rules` and `/rules`.
+(DE, FR, PL, IT, ES), IBAN mod-97, BIC ISO 9362. The full catalog (55 rules, including 5 PDF safety rules) is at `GET /api/v1/rules` and `/rules`.
 
 ## Security model
 - All XML is parsed with `defusedxml` (`forbid_dtd=True, forbid_entities=True, forbid_external=True`).
@@ -27,6 +27,53 @@ ROUND_HALF_UP (`CALC-LINE-01`, `BR-CO-10/13/14/15/16`, `BR-S-09`), EU VAT ID for
 - Strict CSP (`default-src 'self'`, no inline script/style, no CDNs), self-hosted OFL fonts, SHA-256
   `?v=` cache-busting with `immutable` caching, `nosniff`, `X-Frame-Options: DENY`, strict referrer policy.
 - Leads: pydantic validation, honeypot field, per-IP token-bucket rate limit, salted IP hashes only.
+
+## Factur-X / ZUGFeRD PDF/A-3 (`POST /api/v1/validate-pdf`)
+Upload a hybrid PDF as multipart `file` (optional `profile`, default `auto`) or as a raw `application/pdf` body.
+[`app/pdf_extract.py`](app/pdf_extract.py) finds the embedded invoice (`factur-x.xml`, `zugferd-invoice.xml` /
+`ZUGFeRD-invoice.xml`, `xrechnung.xml`, `order-x.xml`, then any `.xml` / `text/xml` attachment in
+`/Names/EmbeddedFiles` or the catalog `/AF`) and hands the bytes to the same defusedxml engine, so an XXE hidden in
+a PDF attachment is still a `400 XML-SEC-01`. The response is the normal report plus
+`pdf_extraction: { pdf_bytes, embedded_xml_filename, embedded_xml_bytes, attachments_inspected, af_relationship, source }`.
+
+| Guard | Limit | Result |
+|---|---|---|
+| PDF size | 5 MB (checked by the body middleware and the extractor) | `413 PDF-SIZE-01` |
+| Magic header | `%PDF-` in the first 1 KiB | `422 PDF-FMT-01` |
+| Encrypted / corrupt / unsupported filter | — | `422 PDF-FMT-01` |
+| No XML attachment | ≤ 20 file specs inspected | `422 PDF-XML-01` |
+| Decompression | XML ≤ 1 MB hard cap and ≤ max(256 KB, 25 × PDF size); own bounded inflater, `/Params /Size` pre-check, pypdf limits tightened | `413 PDF-BOMB-01` |
+| Parse time | 5 s wall clock (`PDF_EXTRACT_TIMEOUT_S`) in a killable forkserver child with an address-space rlimit, max 4 concurrent | `422 PDF-TIME-01` |
+
+The landing-page sandbox accepts `.xml` **or** `.pdf` (drop or pick); PDFs go to `/api/v1/validate-pdf`. Without JS the
+form posts the file to `/validate`, which detects the PDF and renders the report server-side.
+
+## Batch API & Pro keys (`POST /api/v1/validate/batch`)
+```bash
+curl -s -X POST https://einvoice.velagridlabs.com/api/v1/validate/batch -H 'Content-Type: application/json' \
+     -H 'X-API-Key: eis_…' -d '{"invoices": [{"id": "inv-1", "xml": "<Invoice …/>", "profile": "auto"}]}'
+```
+- Body ≤ 5 MB (`413`). Free (no key): ≤ 3 invoices, `RATE_LIMIT_BATCH_FREE_RPM` per IP; 4–25 → `403` with
+  `upgrade_url` `https://einvoice.velagridlabs.com/#pricing`. Pro (valid `X-API-Key`): ≤ 25,
+  `RATE_LIMIT_BATCH_PRO_RPM` per key. More than 25 → `422`. Unknown or revoked key → `401`.
+- Response: `{ tier, total, valid_count, invalid_count, max_invoices, results: [{ id, http_status, …report }] }`.
+  Malformed/XXE items are reported per item; the batch never fails as a whole.
+- Keys (`eis_` + 256 random bits) are stored as SHA-256 hex with a 12-char display prefix in the `api_keys` table
+  and verified with `hmac.compare_digest`; raw keys are printed once and never stored or logged.
+
+```bash
+python -m app.api_keys create --label "ACME ERP"     # prints the key once
+python -m app.api_keys list                          # prefixes, state, last use
+python -m app.api_keys revoke --prefix eis_AbCdEfGh
+docker compose exec einvoice python -m app.api_keys list   # inside the container
+```
+`BOOTSTRAP_PRO_API_KEY` optionally registers one key's hash at startup (staging/testing).
+
+## Country mandate hubs
+`/mandates` plus `/mandates/germany-xrechnung`, `/mandates/france-factur-x`, `/mandates/poland-ksef` and
+`/mandates/spain-verifactu` (content in [`app/mandates.py`](app/mandates.py), reviewed December 2026): milestone
+timeline with server-computed state, required formats, rule links into `/rules/{id}`, a cURL snippet and a CTA
+back to the validator. All are in `sitemap.xml` and `llms.txt`.
 
 ## API
 ```bash
@@ -41,8 +88,8 @@ Response: `{ valid, score, status, detected_profile, profile_key, format_family,
 passed_rules[], errors[], warnings[], info[], document, elapsed_ms }`. Profiles: `auto`, `en16931-ubl`,
 `en16931-cii`, `xrechnung`, `zugferd`, `facturx`, `ksef`, `facturae`, `verifactu`.
 
-Other routes: `GET /api/v1/rules[/{id}]`, `GET /api/v1/samples[/{id}]`, `POST /api/v1/leads`,
-`GET /rules`, `GET /rules/{rule_id}`, `GET /robots.txt`, `/sitemap.xml`, `/llms.txt`, `/docs`,
+Other routes: `POST /api/v1/validate-pdf`, `POST /api/v1/validate/batch`, `GET /api/v1/rules[/{id}]`,
+`GET /api/v1/samples[/{id}]`, `POST /api/v1/leads`, `GET /rules`, `GET /rules/{rule_id}`, `GET /mandates[/{slug}]`, `GET /robots.txt`, `/sitemap.xml`, `/llms.txt`, `/docs`,
 `GET|HEAD /healthz` (cheap liveness probe: no DB, used by the Docker healthcheck).
 
 The three samples (`xrechnung-valid`, `facturx-broken`, `ksef-broken`) are **SYNTHETIC EXAMPLE** data.
@@ -65,8 +112,11 @@ For a local run (`uvicorn app.main:app`) replace the origin with `http://localho
 | `TRUST_PROXY_HEADERS` | `false` | `true` behind Caddy on hel1 (XFF trusted from private peers only) |
 | `ALLOWED_HOSTS` | empty (off) | Host allow-list, e.g. `einvoice.velagridlabs.com,localhost,127.0.0.1` |
 | `CORS_ALLOWED_ORIGINS` | `PUBLIC_BASE_URL` | browser origins allowed to call `/api/*` cross-origin (no credentials) |
-| `RATE_LIMIT_VALIDATE_RPM` / `RATE_LIMIT_LEADS_RPM` | `120` / `5` | per-IP token buckets |
-| `DATABASE_PATH` | `./data/einvoice.sqlite` (`/app/data/…` in Docker) | SQLite leads store |
+| `RATE_LIMIT_VALIDATE_RPM` / `RATE_LIMIT_LEADS_RPM` | `120` / `5` | per-IP token buckets (validate-pdf shares the validate rate) |
+| `RATE_LIMIT_BATCH_FREE_RPM` / `RATE_LIMIT_BATCH_PRO_RPM` | `10` / `120` | batch: per IP (free) / per API key (Pro) |
+| `BOOTSTRAP_PRO_API_KEY` | empty | optional raw `eis_…` key whose hash is registered at startup |
+| `PDF_EXTRACT_TIMEOUT_S` / `PDF_EXTRACT_ISOLATION` | `5` / `process` | PDF parse budget; `thread` only for runtimes without multiprocessing |
+| `DATABASE_PATH` | `./data/einvoice.sqlite` (`/app/data/…` in Docker) | SQLite leads + hashed API keys |
 
 ## Docker
 ```bash
@@ -81,6 +131,8 @@ docker compose up -d --build   # 127.0.0.1:3310 → 8000, non-root uid 10001, re
   `docker-compose.prod.yml` attaches it to the external `deploy_default` network shared with Caddy.
 - Reverse proxy: the shared Caddy (`deploy-caddy-1`, `/opt/deckme/deploy/Caddyfile`) gets the managed
   block in [`deploy/Caddyfile.einvoice`](deploy/Caddyfile.einvoice); Let's Encrypt over HTTP-01 through Cloudflare.
+  Since T-014 the block allows 6 MB request bodies (5 MB PDFs). `deploy-hel1.sh` only inserts the block when it
+  is missing, so an existing live block must be updated to `max_size 6MB` by hand before PDF uploads > 2 MB work.
 - One-shot deploy: [`deploy/deploy-hel1.sh`](deploy/deploy-hel1.sh) (rsync → `.env` with a generated salt on
   first run → `compose up -d --build` → wait healthy → add Caddy block if missing → `caddy validate` + `reload` → public smoke).
 

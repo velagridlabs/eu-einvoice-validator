@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}EU e-invoicing mandates 2025–2028: Germany, France, Poland, Spain — EuroInvoice Shield{% endblock %}
+{% block description %}Country-by-country B2B e-invoicing deadlines, required XML/PDF formats and the validation rules that matter: XRechnung, Factur-X, KSeF and Veri*factu.{% endblock %}
+{% block body_class %}page-mandates{% endblock %}
+{% macro quarter(d) %}{{ (d.year - 2025) * 4 + (d.month - 1) // 3 + 1 }}{% endmacro %}
+{% block content %}
+<section class="rule-hero mandate-hero">
+  <div class="container">
+    <nav class="crumbs mono" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><span aria-current="page">Mandates</span></nav>
+    <h1 class="rule-title">EU e-invoicing mandates by country</h1>
+    <p class="lede">Four national deadlines, one validator. Dates, formats and the rules that fail.</p>
+  </div>
+</section>
+
+<section class="section mandates-section">
+  <div class="container">
+    <div class="horizon card" aria-label="Mandate timeline 2025 to 2028">
+      <div class="horizon-head">
+        <h2 class="horizon-title">2025–2028 at a glance</h2>
+        <span class="horizon-legend mono"><i class="hz-dot is-done"></i>in force <i class="hz-dot is-next"></i>next <i class="hz-dot is-upcoming"></i>upcoming <i class="hz-key-today"></i>today</span>
+      </div>
+      <div class="horizon-grid">
+        <div class="hz-years mono" aria-hidden="true"><span></span><span>2025</span><span>2026</span><span>2027</span><span>2028</span></div>
+        {% for m in mandates %}
+        <a class="hz-row" href="/mandates/{{ m.slug }}">
+          <span class="hz-label"><span class="cc mono">{{ m.code }}</span><span class="hz-country">{{ m.country }}</span></span>
+          <span class="hz-track">
+            <span class="hz-today q-{{ quarter(today) | trim }}" aria-hidden="true"></span>
+            {% for item in m.timeline(today) if item.m.when and item.m.when.year >= 2025 and item.m.when.year <= 2028 %}
+            <span class="hz-mark q-{{ quarter(item.m.when) | trim }} is-{{ item.state }}" title="{{ item.m.label }} · {{ item.m.title }}"><span class="visually-hidden">{{ item.m.label }}: {{ item.m.title }}</span></span>
+            {% endfor %}
+          </span>
+        </a>
+        {% endfor %}
+      </div>
+    </div>
+
+    <ul class="mandate-grid">
+      {% for m in mandates %}
+      {% set nxt = m.next_milestone(today) %}
+      <li>
+        <a class="mandate-card card" href="/mandates/{{ m.slug }}">
+          <span class="mandate-top"><span class="cc cc-lg mono">{{ m.code }}</span><span class="mandate-regime">{{ m.regime }}</span></span>
+          <span class="mandate-name">{{ m.h1 }}</span>
+          {% if nxt %}
+          <span class="mandate-next"><span class="state-pill is-{{ 'pending' if nxt.when is none else 'next' }} mono">{{ 'Pending' if nxt.when is none else 'Next' }}</span><span class="mono">{{ nxt.label }}</span><span>{{ nxt.title }}</span></span>
+          {% endif %}
+          <span class="fmt-chips">{% for f in m.formats %}<span class="mono">{{ f.name }}</span>{% endfor %}</span>
+          <span class="mandate-go">Open hub <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 10h10m-4-4 4 4-4 4"/></svg></span>
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+    <p class="reviewed mono">Last reviewed {{ last_reviewed }} · informational, not legal advice</p>
+  </div>
+</section>
+{% endblock %}

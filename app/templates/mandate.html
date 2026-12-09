@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}{{ mandate.title }} — EuroInvoice Shield{% endblock %}
+{% block description %}{{ mandate.description }}{% endblock %}
+{% block body_class %}page-mandate{% endblock %}
+{% block content %}
+<section class="rule-hero mandate-hero">
+  <div class="container">
+    <nav class="crumbs mono" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/mandates">Mandates</a><span>/</span><span aria-current="page">{{ mandate.country }}</span></nav>
+    <div class="rule-head">
+      <div class="mandate-headline">
+        <span class="cc cc-xl mono" aria-hidden="true">{{ mandate.code }}</span>
+        <div>
+          <h1 class="rule-title">{{ mandate.h1 }}</h1>
+          <p class="lede">{{ mandate.lede }}</p>
+        </div>
+      </div>
+    </div>
+    <dl class="rule-facts mandate-facts">
+      <div><dt>Model</dt><dd>{{ mandate.regime }}</dd></div>
+      <div><dt>Channel</dt><dd>{{ mandate.channel }}</dd></div>
+      <div><dt>Legal basis</dt><dd>{{ mandate.legal_basis }}</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="section rule-body">
+  <div class="container rule-grid">
+    <div class="rule-main">
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v15H4z M4 9h16 M8 3v4 M16 3v4"/></svg>Timeline</h2>
+        <ol class="timeline">
+          {% for item in timeline %}
+          <li class="tl-item is-{{ item.state }}">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <span class="tl-date mono">{{ item.m.label }}</span>
+            <span class="tl-body">
+              <span class="tl-title">{{ item.m.title }}{% if item.state == 'next' %} <span class="state-pill is-next mono">Next</span>{% elif item.state == 'done' %} <span class="state-pill is-done mono">In force</span>{% elif item.state == 'pending' %} <span class="state-pill is-pending mono">Pending</span>{% endif %}</span>
+              <span class="tl-scope">{{ item.m.scope }}</span>
+            </span>
+          </li>
+          {% endfor %}
+        </ol>
+      </article>
+
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v4h4 M9 12h6 M9 16h4"/></svg>Required formats</h2>
+        <ul class="format-grid">
+          {% for f in mandate.formats %}
+          <li class="format-card">
+            <span class="format-top"><span class="format-name">{{ f.name }}</span><span class="format-badge mono {{ 'is-on' if f.validated else 'is-off' }}">{{ 'Validated here' if f.validated else 'Not checked yet' }}</span></span>
+            <span class="format-syntax mono">{{ f.syntax }}</span>
+            <span class="format-note">{{ f.note }}</span>
+          </li>
+          {% endfor %}
+        </ul>
+      </article>
+
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4.5 12.5 5 5 10-11"/></svg>Rules that fail most</h2>
+        <ul class="mandate-rules">
+          {% for r in rules %}
+          <li><a href="/rules/{{ r.id }}"><span class="mono mr-id">{{ r.id }}</span><span class="mr-title">{{ r.title }}</span><span class="sev sev-{{ r.severity }}">{{ r.severity }}</span></a></li>
+          {% endfor %}
+        </ul>
+        {% if mandate.watch %}
+        <ul class="watch-list">
+          {% for w in mandate.watch %}<li>{{ w }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+      </article>
+
+      <div class="snippet" data-snippet>
+        <div class="pg-bar">
+          <span class="snippet-title mono">cURL · {{ mandate.profile }}</span>
+          <button class="btn btn-dark-ghost btn-sm" type="button" data-copy-snippet>Copy</button>
+        </div>
+        <pre class="pg-code" data-snippet-code><code><span class="t-cmd">curl</span> -X POST <span class="t-str">'{{ base_url }}/api/v1/validate?profile={{ mandate.profile }}'</span> \
+  -H <span class="t-str">'Content-Type: application/xml'</span> \
+  --data-binary @invoice.xml{% if mandate.pdf %}{{ "\n\n" }}<span class="t-cmd">curl</span> -X POST {{ base_url }}/api/v1/validate-pdf \
+  -F file=@invoice.pdf{% endif %}</code></pre>
+      </div>
+    </div>
+
+    <aside class="rule-side">
+      <div class="cta-card">
+        <p class="cta-kicker mono">{{ mandate.code }} · {{ mandate.profile }}</p>
+        <h2>Validate a {{ mandate.country }} invoice now</h2>
+        <p>{% if mandate.pdf %}Drop XML or a hybrid PDF.{% else %}Paste XML, get every failing rule.{% endif %} Nothing is stored.</p>
+        <a class="btn btn-light btn-block" href="{{ '/?sample=' ~ mandate.sample ~ '#validator' if mandate.sample else '/#validator' }}">Open the validator</a>
+      </div>
+      <div class="related card">
+        <h3>Other mandates</h3>
+        <ul>
+          {% for o in others %}
+          <li><a href="/mandates/{{ o.slug }}"><span class="mono">{{ o.code }}</span><span>{{ o.h1 }}</span></a></li>
+          {% endfor %}
+        </ul>
+      </div>
+      <p class="reviewed mono">Last reviewed {{ last_reviewed }} · not legal advice</p>
+    </aside>
+  </div>
+</section>
+{% endblock %}

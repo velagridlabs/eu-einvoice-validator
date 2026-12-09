@@ -241,7 +241,8 @@ def test_robots_sitemap_llms(client):
     robots = client.get("/robots.txt")
     assert robots.status_code == 200 and "Sitemap: https://einvoice.test/sitemap.xml" in robots.text
     sitemap = client.get("/sitemap.xml")
-    assert sitemap.status_code == 200 and sitemap.text.count("<url>") == len(RULES) + 2
+    # "/" + "/rules" + every rule, plus "/mandates" and the four country hubs (T-014).
+    assert sitemap.status_code == 200 and sitemap.text.count("<url>") == len(RULES) + 2 + 5
     llms = client.get("/llms.txt")
     assert llms.status_code == 200 and "/api/v1/validate" in llms.text and "BR-CO-15" in llms.text
 

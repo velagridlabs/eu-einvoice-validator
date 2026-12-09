@@ -75,6 +75,17 @@
       if (panel) { panel.hidden = !on; }
     });
     applyInstrument(tab);
+    sandbox.classList.toggle("is-user", tab.hasAttribute("data-user-tab"));
+    var strip = tab.parentNode;
+    if (strip && strip.scrollWidth > strip.clientWidth) {
+      var sr = strip.getBoundingClientRect();
+      var tr = tab.getBoundingClientRect();
+      if (tr.right > sr.right || tr.left < sr.left) {
+        var delta = tr.right > sr.right ? tr.right - sr.right + 14 : tr.left - sr.left - 14;
+        if (strip.scrollBy) { strip.scrollBy({ left: delta, behavior: reduceMotion ? "auto" : "smooth" }); }
+        else { strip.scrollLeft += delta; }
+      }
+    }
     if (focus) { tab.focus(); }
   }
 
@@ -93,10 +104,12 @@
     });
   }
 
-  function renderUserResult(result, httpStatus) {
+  function renderUserResult(result, httpStatus, pdfMeta) {
     var tab = $("[data-user-tab]");
     var panel = $("[data-user-panel]");
     if (!tab || !panel) { return; }
+    var path = $("[data-sb-path]");
+    if (path) { path.textContent = pdfMeta ? "POST /api/v1/validate-pdf" : "POST /api/v1/validate"; }
     var doc = result.document;
     tab.dataset.score = String(result.score);
     tab.dataset.status = result.status;
@@ -111,6 +124,13 @@
     tab.hidden = false;
 
     panel.textContent = "";
+    if (pdfMeta && pdfMeta.embedded_xml_filename) {
+      var src = document.createElement("p");
+      src.className = "pdf-src mono";
+      src.textContent = pdfMeta.embedded_xml_filename + " · " + fmtBytes(pdfMeta.embedded_xml_bytes) +
+        " from " + fmtBytes(pdfMeta.pdf_bytes) + " PDF";
+      panel.appendChild(src);
+    }
     var issues = (result.errors || []).concat(result.warnings || []);
     var list = document.createElement("ul");
     if (issues.length) {
@@ -145,15 +165,55 @@
     selectTab(tab, false);
   }
 
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) { return n + " B"; }
+    if (n < 1048576) { return (n / 1024).toFixed(n < 10240 ? 1 : 0) + " KB"; }
+    return (n / 1048576).toFixed(1) + " MB";
+  }
+
   /* ------------------------------------------------------------ Validator form */
   var form = $("#validator-form");
   var textarea = $("#xml-input");
   var fileInput = $("#file-input");
   var fileName = $("[data-file-name]");
   var dropzone = $("[data-dropzone]");
+  var pdfCard = $("[data-pdf-card]");
+  var validateBtn = $("[data-validate]");
+  var pendingPdf = null;
+  var MAX_PDF = 5 * 1048576;
+
+  function isPdf(file) {
+    return !!file && (file.type === "application/pdf" || /\.pdf$/i.test(file.name || ""));
+  }
+
+  function setPdf(file) {
+    pendingPdf = file;
+    if (dropzone) { dropzone.classList.toggle("has-pdf", !!file); }
+    if (pdfCard) { pdfCard.hidden = !file; }
+    if (validateBtn) { validateBtn.textContent = file ? "Validate PDF" : "Validate XML"; }
+    if (textarea) { textarea.disabled = !!file; }
+    if (!file) {
+      if (fileName) { fileName.textContent = "Upload"; }
+      return;
+    }
+    $("[data-pdf-name]").textContent = file.name || "invoice.pdf";
+    $("[data-pdf-sub]").textContent = fmtBytes(file.size) + " · embedded XML extracted on validate";
+    if (fileName) { fileName.textContent = file.name || "PDF"; }
+  }
 
   function loadFile(file) {
     if (!file || !textarea) { return; }
+    if (isPdf(file)) {
+      if (file.size > MAX_PDF) {
+        setPdf(null);
+        if (fileName) { fileName.textContent = "Over 5 MB"; }
+        return;
+      }
+      setPdf(file);
+      return;
+    }
+    setPdf(null);
     if (file.size > 1048576) {
       textarea.value = "";
       if (fileName) { fileName.textContent = "Over 1 MB"; }
@@ -188,6 +248,7 @@
       e.preventDefault();
       var id = chip.getAttribute("data-sample");
       fetchSample(id).then(function (xml) {
+        setPdf(null);
         if (textarea) { textarea.value = xml; }
         if (fileName) { fileName.textContent = "Upload"; }
         if (fileInput) { fileInput.value = ""; }
@@ -198,29 +259,49 @@
 
   if (form && textarea) {
     var submitBtn = $("[data-validate]", form);
+    var pdfClear = $("[data-pdf-clear]");
+    if (pdfClear) {
+      pdfClear.addEventListener("click", function () {
+        setPdf(null);
+        if (fileInput) { fileInput.value = ""; }
+        textarea.focus();
+      });
+    }
     form.addEventListener("submit", function (e) {
       var xml = textarea.value.trim();
-      if (!xml) { e.preventDefault(); textarea.focus(); return; }
+      var pdf = pendingPdf;
+      if (!xml && !pdf) { e.preventDefault(); textarea.focus(); return; }
       e.preventDefault();
       var label = submitBtn.textContent;
-      submitBtn.textContent = "Validating…";
+      submitBtn.textContent = pdf ? "Extracting…" : "Validating…";
       submitBtn.disabled = true;
-      fetch("/api/v1/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ xml: xml, profile: "auto" })
-      }).then(function (r) {
+      var request;
+      if (pdf) {
+        var fd = new FormData();
+        fd.append("file", pdf, pdf.name || "invoice.pdf");
+        fd.append("profile", "auto");
+        request = fetch("/api/v1/validate-pdf", { method: "POST", headers: { Accept: "application/json" }, body: fd });
+      } else {
+        request = fetch("/api/v1/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ xml: xml, profile: "auto" })
+        });
+      }
+      request.then(function (r) {
         return r.json().then(function (body) { return { status: r.status, body: body }; });
       }).then(function (res) {
+        var meta = pdf ? (res.body && res.body.pdf_extraction) || { pdf_bytes: pdf.size } : null;
         if (res.body && typeof res.body.score === "number") {
-          renderUserResult(res.body, res.status);
+          renderUserResult(res.body, res.status, meta);
         } else {
           renderUserResult({ score: 0, status: "FAIL", checks_passed: 0, elapsed_ms: 0, errors: [
             { rule_id: "HTTP " + res.status, severity: "error", message: (res.body && res.body.detail) || "Request failed", url: "/rules" }
-          ] }, res.status);
+          ] }, res.status, meta);
         }
         if (window.innerWidth < 1080 && sandbox) { sandbox.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" }); }
       }).catch(function () {
+        if (pdf) { textarea.disabled = false; }
         form.submit();
       }).then(function () {
         submitBtn.textContent = label;
@@ -311,6 +392,25 @@
       }).then(function () { runBtn.classList.remove("is-busy"); });
     });
   }
+
+  /* ------------------------------------------------------------ Mandate snippet copy */
+  $all("[data-snippet]").forEach(function (box) {
+    var btn = $("[data-copy-snippet]", box);
+    var code = $("[data-snippet-code]", box);
+    if (!btn || !code) { return; }
+    var timer = 0;
+    btn.addEventListener("click", function () {
+      var done = function () {
+        btn.textContent = "Copied ✓";
+        btn.classList.add("is-copied");
+        clearTimeout(timer);
+        timer = setTimeout(function () { btn.textContent = "Copy"; btn.classList.remove("is-copied"); }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(code.textContent).then(done, done);
+      } else { done(); }
+    });
+  });
 
   /* ------------------------------------------------------------ Lead form */
   var lead = $("[data-lead-form]");

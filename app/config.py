@@ -36,6 +36,13 @@ class Settings:
     ip_hash_salt: str = field(default=DEFAULT_SALT, repr=False)
     rate_limit_validate_rpm: int = 120
     rate_limit_leads_rpm: int = 5
+    # Batch endpoint: free tier per client IP, Pro tier per API key.
+    rate_limit_batch_free_rpm: int = 10
+    rate_limit_batch_pro_rpm: int = 120
+    # Optional: register this raw Pro key (hash only) at startup — handy for staging / first deploy.
+    bootstrap_pro_api_key: str = field(default="", repr=False)
+    # Hard wall-clock budget for parsing one PDF in the isolated extractor process.
+    pdf_extract_timeout_s: float = 5.0
     trust_proxy_headers: bool = False
     log_level: str = "INFO"
     # Browser origins allowed to call /api/* cross-origin. Empty → only the canonical origin.
@@ -56,6 +63,10 @@ class Settings:
             ip_hash_salt=(os.getenv("IP_HASH_SALT") or "").strip() or DEFAULT_SALT,
             rate_limit_validate_rpm=_env_int("RATE_LIMIT_VALIDATE_RPM", 120),
             rate_limit_leads_rpm=_env_int("RATE_LIMIT_LEADS_RPM", 5),
+            rate_limit_batch_free_rpm=_env_int("RATE_LIMIT_BATCH_FREE_RPM", 10),
+            rate_limit_batch_pro_rpm=_env_int("RATE_LIMIT_BATCH_PRO_RPM", 120),
+            bootstrap_pro_api_key=(os.getenv("BOOTSTRAP_PRO_API_KEY") or "").strip(),
+            pdf_extract_timeout_s=float(max(1, min(_env_int("PDF_EXTRACT_TIMEOUT_S", 5), 30))),
             trust_proxy_headers=_env_bool("TRUST_PROXY_HEADERS", False),
             log_level=(os.getenv("LOG_LEVEL") or "INFO").strip().upper() or "INFO",
             cors_allowed_origins=_env_list("CORS_ALLOWED_ORIGINS"),

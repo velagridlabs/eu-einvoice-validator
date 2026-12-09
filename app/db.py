@@ -1,4 +1,4 @@
-"""SQLite lead storage (WAL) and an in-memory token-bucket rate limiter."""
+"""SQLite lead + hashed API-key storage (WAL) and an in-memory token-bucket rate limiter."""
 
 from __future__ import annotations
 
@@ -68,6 +68,17 @@ class Database:
                     ip_hash TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_leads_created ON leads (created_at DESC);
+                -- Pro API keys: only a SHA-256 digest of the key is stored, never the key itself.
+                CREATE TABLE IF NOT EXISTS api_keys (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key_prefix TEXT NOT NULL UNIQUE,
+                    key_hash TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    tier TEXT NOT NULL DEFAULT 'pro',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT
+                );
                 """
             )
 

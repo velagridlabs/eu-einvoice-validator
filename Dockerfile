@@ -9,6 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     DATABASE_PATH=/app/data/einvoice.sqlite \
+    PDF_EXTRACT_ISOLATION=process \
     PUBLIC_BASE_URL=https://einvoice.velagridlabs.com
 
 WORKDIR /app
@@ -17,7 +18,8 @@ RUN groupadd --gid 10001 appuser \
     && useradd --uid 10001 --gid 10001 --shell /usr/sbin/nologin --create-home appuser
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+    && python -c "import pypdf, defusedxml; print('pypdf', pypdf.__version__)"
 
 COPY app /app/app
 

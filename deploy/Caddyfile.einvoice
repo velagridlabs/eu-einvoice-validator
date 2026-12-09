@@ -16,9 +16,10 @@ einvoice.velagridlabs.com {
 		-Server
 	}
 
-	# App caps request bodies at ~1.5 MiB (1 MiB XML + JSON/multipart overhead) and answers 413 itself.
+	# The app caps bodies per route and answers 413 itself: ~1.5 MiB for XML, 5 MiB + multipart framing for
+	# /api/v1/validate-pdf and /validate (Factur-X PDFs), 5 MiB for /api/v1/validate/batch. Keep this above 5.25 MiB.
 	request_body {
-		max_size 2MB
+		max_size 6MB
 	}
 
 	# The app sets CSP, nosniff, frame and cache headers per route; do not override them here.

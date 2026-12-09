@@ -40,12 +40,20 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
         <input type="hidden" name="profile" value="auto">
         <div class="dropzone" data-dropzone>
           <label class="visually-hidden" for="xml-input">Invoice XML</label>
-          <textarea id="xml-input" name="xml" spellcheck="false" autocomplete="off" placeholder="Paste invoice XML or drop a file here   ( / )">{{ xml_value }}</textarea>
-          <div class="dz-overlay" aria-hidden="true">Drop .xml</div>
+          <textarea id="xml-input" name="xml" spellcheck="false" autocomplete="off" placeholder="Paste invoice XML, or drop .xml / Factur-X .pdf   ( / )">{{ xml_value }}</textarea>
+          <div class="pdf-card" data-pdf-card hidden>
+            <svg class="pdf-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M8 3h11l7 7v19H8z M19 3v7h7"/><path class="pdf-icon-xml" d="m13 19-2.5 2.5L13 24 M19 19l2.5 2.5L19 24 M17 18l-2 7"/></svg>
+            <span class="pdf-meta">
+              <span class="pdf-name mono" data-pdf-name>invoice.pdf</span>
+              <span class="pdf-sub mono" data-pdf-sub>PDF/A-3 · embedded XML</span>
+            </span>
+            <button class="pdf-clear" type="button" data-pdf-clear aria-label="Remove PDF"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 6 8 8M14 6l-8 8"/></svg></button>
+          </div>
+          <div class="dz-overlay" aria-hidden="true">Drop .xml or .pdf</div>
         </div>
         <div class="validator-row">
           <label class="btn btn-ghost file-btn">
-            <input class="visually-hidden" id="file-input" type="file" name="file" accept=".xml,application/xml,text/xml">
+            <input class="visually-hidden" id="file-input" type="file" name="file" accept=".xml,.pdf,application/xml,text/xml,application/pdf">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3m0 0L6.5 6.5M10 3l3.5 3.5M3.5 13v2.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span data-file-name>Upload</span>
           </label>
@@ -56,15 +64,15 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
           {% for s in scenarios %}
           <a class="chip" href="/?sample={{ s.id }}#validator" data-sample="{{ s.id }}">{{ s.sample.standard }}</a>
           {% endfor %}
-          <span class="sample-note mono">≤ 1 MB · not stored</span>
+          <span class="sample-note mono">XML or PDF · not stored</span>
         </div>
       </form>
     </div>
 
-    <div class="sandbox" data-sandbox aria-label="Live compliance sandbox">
+    <div class="sandbox{{ ' is-user' if user_result }}" data-sandbox aria-label="Live compliance sandbox">
       <div class="sb-bar">
         <span class="sb-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span class="sb-path mono">POST /api/v1/validate</span>
+        <span class="sb-path mono" data-sb-path>POST /api/v1/{{ 'validate-pdf' if user_pdf else 'validate' }}</span>
         <span class="synthetic mono">SYNTHETIC EXAMPLE</span>
       </div>
       <div class="sb-tabs" role="tablist" aria-label="Scenarios">
@@ -104,6 +112,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
         </div>
         {% endfor %}
         <div class="sb-panel" id="sb-user" role="tabpanel" aria-labelledby="tab-user" data-user-panel {% if not user_result %}hidden{% endif %}>
+          {% if user_pdf and user_pdf.embedded_xml_filename %}<p class="pdf-src mono" data-pdf-src>{{ user_pdf.embedded_xml_filename }} · {{ "{:,}".format(user_pdf.embedded_xml_bytes) }} B from {{ "{:,}".format(user_pdf.pdf_bytes) }} B PDF</p>{% else %}<p class="pdf-src mono" data-pdf-src hidden></p>{% endif %}
           {% if user_result %}{{ diag_list(user_result) }}{% endif %}
         </div>
       </div>
@@ -182,8 +191,8 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
       <p class="section-sub">Call it from CI, ERP exports or checkout webhooks.</p>
       <ul class="endpoint-list mono">
         <li><span class="verb verb-post">POST</span>/api/v1/validate</li>
-        <li><span class="verb">GET</span>/api/v1/rules</li>
-        <li><span class="verb">GET</span>/api/v1/samples</li>
+        <li><span class="verb verb-post">POST</span>/api/v1/validate-pdf</li>
+        <li><span class="verb verb-post">POST</span>/api/v1/validate/batch</li>
       </ul>
     </div>
     <div class="playground" data-playground>
@@ -238,7 +247,7 @@ print(report[<span class="t-str">"status"</span>], report[<span class="t-str">"s
       </div>
     </div>
 
-    <div class="lead card">
+    <div class="lead card" id="pricing">
       <h3>Pro API &amp; Bridge access</h3>
       <ol class="steps">
         <li><span class="step-n mono">1</span>API key in one day</li>

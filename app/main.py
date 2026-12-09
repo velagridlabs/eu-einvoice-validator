@@ -23,15 +23,19 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
+from app.api_keys import bootstrap_key, verify_key
 from app.config import DEFAULT_SALT, Settings, get_settings
 from app.db import Database, TokenBucketRateLimiter, hash_ip
+from app.mandates import LAST_REVIEWED, MANDATES, get_mandate
 from app.models import LeadRequest
-from app.rules import CLUSTERS, RULES, get_rule, rules_by_cluster
+from app.pdf_extract import MAX_PDF_BYTES, PdfRejected, extract_embedded_xml_isolated, looks_like_pdf
+from app.rules import CLUSTERS, RULES, RULES_BY_ID, get_rule, rules_by_cluster
 from app.samples import SAMPLES, SYNTHETIC_LABEL, get_sample
 from app.validator import (
     MAX_XML_BYTES,
@@ -47,6 +51,13 @@ STATIC_DIR = BASE_DIR / "static"
 
 # Raw XML is capped at 1 MiB by the validator; JSON escaping and multipart framing add overhead.
 MAX_REQUEST_BODY_BYTES = MAX_XML_BYTES + 512 * 1024
+# PDF uploads: 5 MB file + multipart framing. Batch: the whole JSON body is capped at 5 MB.
+MAX_PDF_REQUEST_BYTES = MAX_PDF_BYTES + 256 * 1024
+MAX_BATCH_BODY_BYTES = 5 * 1024 * 1024
+BATCH_FREE_MAX = 3
+BATCH_PRO_MAX = 25
+PDF_PATHS = ("/api/v1/validate-pdf", "/validate")
+BATCH_PATH = "/api/v1/validate/batch"
 
 STRICT_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
@@ -95,26 +106,34 @@ def build_templates() -> Jinja2Templates:
 # --------------------------------------------------------------------------- middleware
 
 
-def structured_size_error() -> dict[str, Any]:
+def structured_size_error(path: str = "") -> dict[str, Any]:
+    if path == BATCH_PATH:
+        message = f"Batch request body exceeds {MAX_BATCH_BODY_BYTES:,} bytes (5 MB). Split it into smaller batches."
+        return {"valid": False, "status": "FAIL", "summary": message, "detail": message, "errors": [], "results": []}
+    if path in PDF_PATHS:
+        return rejected_result(DocumentRejected(413, "PDF-SIZE-01", f"Upload exceeds {MAX_PDF_REQUEST_BYTES:,} bytes; PDFs are limited to {MAX_PDF_BYTES:,} bytes (5 MB)."))
     return rejected_result(
         DocumentRejected(413, "XML-SIZE-01", f"Request body exceeds {MAX_REQUEST_BODY_BYTES:,} bytes; XML is limited to {MAX_XML_BYTES:,} bytes (1 MB).")
     )
 
 
 class BodySizeLimitMiddleware:
-    """Reject oversized bodies before any parser buffers them."""
+    """Reject oversized bodies before any parser buffers them. Limits are per path (default `max_bytes`)."""
 
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int, path_limits: dict[str, int] | None = None) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.path_limits = path_limits or {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
             await self.app(scope, receive, send)
             return
-        too_large = JSONResponse(structured_size_error(), status_code=413)
+        path = scope.get("path", "")
+        limit = self.path_limits.get(path, self.max_bytes)
+        too_large = JSONResponse(structured_size_error(path), status_code=413)
         declared = dict(scope["headers"]).get(b"content-length", b"")
-        if declared.isdigit() and int(declared) > self.max_bytes:
+        if declared.isdigit() and int(declared) > limit:
             await too_large(scope, receive, send)
             return
         body = bytearray()
@@ -125,7 +144,7 @@ class BodySizeLimitMiddleware:
                 return
             body.extend(message.get("body", b""))
             more = message.get("more_body", False)
-            if len(body) > self.max_bytes:
+            if len(body) > limit:
                 await too_large(scope, receive, send)
                 return
         replayed = False
@@ -195,9 +214,27 @@ def build_scenarios() -> list[dict[str, Any]]:
     return scenarios
 
 
-def api_error(status_code: int, message: str, **extra: Any) -> JSONResponse:
+def api_error(status_code: int, message: str, headers: dict[str, str] | None = None, **extra: Any) -> JSONResponse:
     payload = {"valid": False, "status": "FAIL", "summary": message, "detail": message, "errors": [], **extra}
-    return JSONResponse(payload, status_code=status_code, headers={"Cache-Control": "no-store"})
+    return JSONResponse(payload, status_code=status_code, headers={"Cache-Control": "no-store", **(headers or {})})
+
+
+def empty_pdf_meta(pdf_bytes: int) -> dict[str, Any]:
+    return {"pdf_bytes": pdf_bytes, "embedded_xml_filename": None, "embedded_xml_bytes": 0}
+
+
+def validate_batch_item(index: int, item: Any) -> dict[str, Any]:
+    """Validate one batch entry. Bad entries become per-item rejections; nothing here raises."""
+    item_id = f"inv-{index + 1}"
+    if isinstance(item, dict) and isinstance(item.get("id"), (str, int)) and not isinstance(item.get("id"), bool):
+        item_id = str(item["id"])[:64] or item_id
+    xml = item.get("xml") if isinstance(item, dict) else None
+    if not isinstance(xml, str) or not xml.strip():
+        exc = DocumentRejected(422, "XML-WF-01", "Batch item must be an object with a non-empty string field 'xml'.")
+        return {"id": item_id, "http_status": 422, **rejected_result(exc)}
+    profile = item.get("profile", "auto")
+    status_code, result = validate_document(xml, (profile if isinstance(profile, str) else "auto")[:32])
+    return {"id": item_id, "http_status": status_code, **result}
 
 
 # --------------------------------------------------------------------------- app factory
@@ -214,6 +251,9 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     scenarios = build_scenarios()
     if cfg.ip_hash_salt == DEFAULT_SALT:
         log.warning("IP_HASH_SALT is the public default; set a random value in production.")
+    if cfg.bootstrap_pro_api_key:
+        if bootstrap_key(database, cfg.bootstrap_pro_api_key):
+            log.info("Registered the BOOTSTRAP_PRO_API_KEY hash in api_keys.")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -236,12 +276,16 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     app.state.templates = templates
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-    app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        max_bytes=MAX_REQUEST_BODY_BYTES,
+        path_limits={**{p: MAX_PDF_REQUEST_BYTES for p in PDF_PATHS}, BATCH_PATH: MAX_BATCH_BODY_BYTES},
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept"],
+        allow_headers=["Content-Type", "Accept", "X-API-Key"],
         allow_credentials=False,
         max_age=600,
     )
@@ -270,8 +314,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
                 response.headers["Cache-Control"] = "public, max-age=300"
         return response
 
-    def enforce_rate_limit(request: Request, bucket: str, rpm: int) -> None:
-        allowed, retry_after = limiter.check(bucket, client_ip(request, cfg), rpm)
+    def enforce_rate_limit(request: Request, bucket: str, rpm: int, key: str | None = None) -> None:
+        allowed, retry_after = limiter.check(bucket, key or client_ip(request, cfg), rpm)
         if not allowed:
             raise HTTPException(429, "Rate limit exceeded. Please retry shortly.", headers={"Retry-After": str(retry_after)})
 
@@ -281,6 +325,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     def render_home(request: Request, *, active: str = "xrechnung-valid", xml_value: str = "",
                     user_result: dict[str, Any] | None = None, user_status: int = 200,
                     lead_state: str | None = None, status_code: int = 200) -> HTMLResponse:
+        user_pdf = (user_result or {}).get("pdf_extraction")
         grouped = rules_by_cluster()
         return templates.TemplateResponse(
             request=request,
@@ -291,6 +336,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
                 xml_value=xml_value,
                 user_result=user_result,
                 user_status=user_status,
+                user_pdf=user_pdf,
                 user_offset=gauge_offset(user_result["score"]) if user_result else "100.0",
                 user_status_class=status_class(user_result["status"]) if user_result else "",
                 grouped=grouped,
@@ -337,6 +383,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "rule_count": len(RULES),
             "supported_profiles": [{"key": k, "label": v} for k, v in SUPPORTED_PROFILES.items()],
             "max_xml_bytes": MAX_XML_BYTES,
+            "max_pdf_bytes": MAX_PDF_BYTES,
+            "batch": {"free_max_invoices": BATCH_FREE_MAX, "pro_max_invoices": BATCH_PRO_MAX, "max_body_bytes": MAX_BATCH_BODY_BYTES},
             "database": "ok" if database.ping() else "error",
         }
 
@@ -407,6 +455,83 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         status_code, result = validate_document(xml, profile[:32])
         return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
 
+    async def validate_pdf_bytes(data: bytes, profile: str) -> tuple[int, dict[str, Any]]:
+        try:
+            extraction = await extract_embedded_xml_isolated(data, timeout=cfg.pdf_extract_timeout_s)
+        except PdfRejected as exc:
+            result = rejected_result(DocumentRejected(exc.status_code, exc.rule_id, exc.message))
+            result["pdf_extraction"] = empty_pdf_meta(len(data))
+            return exc.status_code, result
+        status_code, result = validate_document(extraction.xml, (profile or "auto")[:32])
+        result["pdf_extraction"] = extraction.metadata()
+        return status_code, result
+
+    @app.post("/api/v1/validate-pdf")
+    async def api_validate_pdf(request: Request) -> Response:
+        """Validate the XML embedded in a Factur-X / ZUGFeRD / XRechnung PDF/A-3 (multipart `file` or raw application/pdf)."""
+        enforce_rate_limit(request, "validate-pdf", cfg.rate_limit_validate_rpm)
+        ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        profile = request.query_params.get("profile", "auto")
+        if ctype in ("application/pdf", "application/octet-stream"):
+            data = await request.body()
+        elif ctype == "multipart/form-data":
+            try:
+                form = await request.form(max_files=1, max_fields=10)
+            except Exception:
+                return api_error(400, "Malformed multipart body.")
+            upload = form.get("file")
+            prof = form.get("profile")
+            profile = prof if isinstance(prof, str) and prof.strip() else profile
+            data = await upload.read(MAX_PDF_BYTES + 1) if isinstance(upload, UploadFile) else b""
+            if not data:
+                return api_error(422, "Form must contain a non-empty PDF 'file' upload.", pdf_extraction=empty_pdf_meta(0))
+        else:
+            return api_error(415, f"Unsupported Content-Type '{ctype}'. Use multipart/form-data (field 'file') or application/pdf.")
+        status_code, result = await validate_pdf_bytes(data, profile)
+        return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/validate/batch")
+    async def api_validate_batch(request: Request) -> Response:
+        """Validate up to 3 invoices per call (free) or 25 with a Pro `X-API-Key`."""
+        raw_key = request.headers.get("x-api-key")
+        record = None
+        if raw_key is not None:
+            record = await run_in_threadpool(verify_key, database, raw_key.strip())
+            if record is None:
+                return api_error(401, "Invalid or revoked X-API-Key.", headers={"WWW-Authenticate": 'ApiKey header="X-API-Key"'})
+        tier = "pro" if record else "free"
+        max_items = BATCH_PRO_MAX if record else BATCH_FREE_MAX
+        if record:
+            enforce_rate_limit(request, "batch-pro", cfg.rate_limit_batch_pro_rpm, key=record.key_prefix)
+        else:
+            enforce_rate_limit(request, "batch-free", cfg.rate_limit_batch_free_rpm)
+        ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if ctype not in ("application/json", ""):
+            return api_error(415, f"Unsupported Content-Type '{ctype}'. Send application/json {{\"invoices\": [...]}}.")
+        try:
+            data = json.loads(await request.body() or b"null")
+        except (ValueError, UnicodeDecodeError):
+            return api_error(400, "Request body is not valid JSON.")
+        invoices = data.get("invoices") if isinstance(data, dict) else None
+        if not isinstance(invoices, list) or not invoices:
+            return api_error(422, "JSON body must contain a non-empty array 'invoices' of {id, xml, profile} objects.")
+        if len(invoices) > BATCH_PRO_MAX:
+            return api_error(422, f"A batch holds at most {BATCH_PRO_MAX} invoices; got {len(invoices)}. Split it into several requests.",
+                             tier=tier, max_invoices=max_items, requested=len(invoices))
+        if len(invoices) > max_items:
+            return api_error(
+                403, f"The free tier validates up to {BATCH_FREE_MAX} invoices per batch; got {len(invoices)}. "
+                     f"Send a Pro X-API-Key for up to {BATCH_PRO_MAX}.",
+                tier=tier, max_invoices=max_items, requested=len(invoices), upgrade_url=f"{cfg.public_base_url}/#pricing",
+            )
+        results = await run_in_threadpool(lambda: [validate_batch_item(i, item) for i, item in enumerate(invoices)])
+        valid_count = sum(1 for r in results if r["valid"])
+        body = {
+            "tier": tier, "total": len(results), "valid_count": valid_count, "invalid_count": len(results) - valid_count,
+            "max_invoices": max_items, "results": results,
+        }
+        return JSONResponse(body, status_code=200, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/v1/leads")
     async def api_leads(request: Request) -> Response:
         enforce_rate_limit(request, "leads", cfg.rate_limit_leads_rpm)
@@ -450,6 +575,20 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     @app.post("/validate", response_class=HTMLResponse)
     async def validate_form(request: Request) -> HTMLResponse:
         enforce_rate_limit(request, "validate", cfg.rate_limit_validate_rpm)
+        if request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+            try:
+                form = await request.form(max_files=1, max_fields=10)
+            except Exception:
+                form = None
+            upload = form.get("file") if form is not None else None
+            if isinstance(upload, UploadFile):
+                head = await upload.read(1024)
+                await upload.seek(0)
+                if looks_like_pdf(head):
+                    data = await upload.read(MAX_PDF_BYTES + 1)
+                    prof = form.get("profile")
+                    status_code, result = await validate_pdf_bytes(data, prof if isinstance(prof, str) else "auto")
+                    return render_home(request, active="user", user_result=result, user_status=status_code)
         payload = await read_validate_payload(request)
         if isinstance(payload, JSONResponse):
             body = json.loads(payload.body)
@@ -481,6 +620,30 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
                                  canonical_url=f"{cfg.public_base_url}/rules/{rule.id}"),
         )
 
+    @app.get("/mandates", response_class=HTMLResponse)
+    async def mandates_index(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request=request, name="mandates.html",
+            context=page_context(mandates=list(MANDATES.values()), today=date.today(), last_reviewed=LAST_REVIEWED,
+                                 canonical_url=f"{cfg.public_base_url}/mandates"),
+        )
+
+    @app.get("/mandates/{slug}", response_class=HTMLResponse)
+    async def mandate_detail(request: Request, slug: str) -> Response:
+        mandate = get_mandate(slug.lower())
+        if mandate is None:
+            raise HTTPException(404, f"No mandate hub for '{slug}'.")
+        if mandate.slug != slug:
+            return RedirectResponse(f"/mandates/{mandate.slug}", status_code=301)
+        return templates.TemplateResponse(
+            request=request, name="mandate.html",
+            context=page_context(
+                mandate=mandate, timeline=mandate.timeline(), rules=[RULES_BY_ID[r] for r in mandate.rule_ids],
+                others=[m for m in MANDATES.values() if m.slug != mandate.slug], last_reviewed=LAST_REVIEWED,
+                canonical_url=f"{cfg.public_base_url}/mandates/{mandate.slug}",
+            ),
+        )
+
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> FileResponse:
         return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
@@ -492,7 +655,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     @app.get("/sitemap.xml", include_in_schema=False)
     async def sitemap() -> Response:
         base = cfg.public_base_url
-        urls = [f"{base}/", f"{base}/rules"] + [f"{base}/rules/{r.id}" for r in RULES]
+        urls = ([f"{base}/", f"{base}/mandates"] + [f"{base}/mandates/{m}" for m in MANDATES]
+                + [f"{base}/rules"] + [f"{base}/rules/{r.id}" for r in RULES])
         body = "".join(f"  <url><loc>{xml_escape(u)}</loc></url>\n" for u in urls)
         xml = f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{body}</urlset>\n'
         return Response(xml, media_type="application/xml")
@@ -512,11 +676,21 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "## Pages",
             f"- [Validator]({base}/): paste or upload an e-invoice XML and get a scored report",
             f"- [Rule reference]({base}/rules): every check with its EN 16931 / national source",
+            f"- [Country mandates]({base}/mandates): e-invoicing timelines, formats and rules for DE, FR, PL, ES",
             f"- [Sitemap]({base}/sitemap.xml)",
+            "",
+            "## Country mandate hubs",
+        ]
+        lines += [f"- [{m.country}: {m.h1.split(': ', 1)[-1]}]({base}/mandates/{m.slug}): {m.lede}" for m in MANDATES.values()]
+        lines += [
             "",
             "## API",
             f"- [Health]({base}/api/v1/health): status, rule count, supported profiles",
             f"- POST {base}/api/v1/validate: JSON {{\"xml\": \"...\", \"profile\": \"auto\"}}, raw application/xml, or multipart 'file'",
+            f"- POST {base}/api/v1/validate-pdf: Factur-X / ZUGFeRD PDF/A-3 (multipart 'file' or raw application/pdf, ≤ 5 MB); "
+            "extracts the embedded XML safely and returns the report plus pdf_extraction metadata",
+            f"- POST {base}/api/v1/validate/batch: JSON {{\"invoices\": [{{\"id\", \"xml\", \"profile\"}}]}}; "
+            f"free tier up to {BATCH_FREE_MAX} invoices, Pro X-API-Key up to {BATCH_PRO_MAX}",
             f"- [Rule catalog]({base}/api/v1/rules): machine-readable rules",
             f"- [Samples]({base}/api/v1/samples): three SYNTHETIC EXAMPLE invoices",
             f"- [OpenAPI docs]({base}/docs)",

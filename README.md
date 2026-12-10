@@ -1,5 +1,7 @@
 # EuroInvoice Shield by VelaGrid — EU e-Invoice Validator & Bridge (MVP)
 
+> **Public Beta:** Verify critical outputs independently while active hardening is underway.
+
 **Production:** <https://einvoice.velagridlabs.com> · API docs: <https://einvoice.velagridlabs.com/docs> ·
 [`llms.txt`](https://einvoice.velagridlabs.com/llms.txt)
 

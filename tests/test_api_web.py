@@ -27,7 +27,7 @@ def test_validate_json_body(client):
     r = client.post("/api/v1/validate", json={"xml": FACTURX_BROKEN, "profile": "auto"})
     assert r.status_code == 200
     body = r.json()
-    assert body["status"] == "FAIL" and len(body["errors"]) == 3
+    assert body["status"] == "FAIL" and len(body["errors"]) == 2 and [w["rule_id"] for w in body["warnings"]] == ["IBAN-MOD97"]
     assert r.headers["cache-control"] == "no-store"
 
 
@@ -58,7 +58,7 @@ def test_validate_malformed_via_api_is_422(client):
 
 
 def test_validate_oversized_xml_in_json_is_413(client):
-    r = client.post("/api/v1/validate", json={"xml": "<x>" + "a" * 1_100_000 + "</x>"})
+    r = client.post("/api/v1/validate", json={"xml": "<x>" + "a" * 5_300_000 + "</x>"})
     assert r.status_code == 413 and r.json()["errors"][0]["rule_id"] == "XML-SIZE-01"
 
 
@@ -194,7 +194,7 @@ def test_fonts_self_hosted_with_licenses(client):
 def test_home_ssr_sandbox_and_copy_budget(client):
     html = client.get("/").text
     assert "Validate EU" in html and "SYNTHETIC EXAMPLE" in html
-    assert "XRechnung · Pass" in html and "Factur-X · 3 Errors" in html and "KSeF · NIP Fail" in html
+    assert "XRechnung · Pass" in html and "Factur-X · 2 Errors" in html and "KSeF · NIP Fail" in html
     assert 'stroke-dashoffset="0.0"' in html  # SSR gauge state for the PASS scenario
     h1 = re.search(r"<h1>(.*?)</h1>", html, re.S).group(1)
     words = re.sub(r"<[^>]+>", " ", h1).split()

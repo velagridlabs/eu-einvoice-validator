@@ -124,7 +124,7 @@ def test_bomb_rejected_even_when_params_size_lies():
 
 def test_hard_cap_applies_even_when_ratio_would_allow():
     xml = " " * (MAX_EMBEDDED_XML_BYTES + 10) + FACTURX_VALID
-    pdf = make_pdf([("factur-x.xml", xml)], padding=60_000, declared_size=50)
+    pdf = make_pdf([("factur-x.xml", xml)], padding=220_000, declared_size=50)
     assert expansion_limit(len(pdf)) == MAX_EMBEDDED_XML_BYTES
     exc = rejected(pdf)
     assert (exc.status_code, exc.rule_id) == (413, "PDF-BOMB-01")
@@ -172,7 +172,8 @@ def test_api_invalid_zugferd_pdf_reports_rule_errors(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "FAIL"
-    assert sorted(e["rule_id"] for e in body["errors"]) == ["BR-CO-15", "FX-BT10-01", "IBAN-MOD97"]
+    assert sorted(e["rule_id"] for e in body["errors"]) == ["BR-CO-15", "FX-BT10-01"]
+    assert [w["rule_id"] for w in body["warnings"]] == ["IBAN-MOD97"]
 
 
 def test_api_raw_application_pdf_body_with_profile_query(client):
@@ -231,7 +232,7 @@ def test_api_validate_pdf_rate_limited(make_client):
 
 
 def test_existing_xml_endpoint_still_caps_at_xml_limit(client):
-    r = client.post("/api/v1/validate", content=b"<x>" + b"a" * 2_000_000 + b"</x>", headers={"Content-Type": "application/xml"})
+    r = client.post("/api/v1/validate", content=b"<x>" + b"a" * 5_300_000 + b"</x>", headers={"Content-Type": "application/xml"})
     assert r.status_code == 413 and r.json()["errors"][0]["rule_id"] == "XML-SIZE-01"
 
 

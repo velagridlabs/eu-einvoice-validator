@@ -49,10 +49,13 @@ BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
 
-# Raw XML is capped at 1 MiB by the validator; JSON escaping and multipart framing add overhead.
-MAX_REQUEST_BODY_BYTES = MAX_XML_BYTES + 512 * 1024
-# PDF uploads: 5 MB file + multipart framing. Batch: the whole JSON body is capped at 5 MB.
-MAX_PDF_REQUEST_BYTES = MAX_PDF_BYTES + 256 * 1024
+# The reverse proxy (deploy/Caddyfile.einvoice) caps bodies at 6 MB = 6,000,000 bytes. Every app cap stays below it so
+# oversized uploads always get the app's structured JSON 413, never a bare proxy error.
+PROXY_BODY_CAP_BYTES = 6_000_000
+# XML (≤ 5 MiB) and PDF (≤ 5 MiB) uploads share one body cap: 5 MiB + room for JSON escaping / multipart framing.
+MAX_REQUEST_BODY_BYTES = 5_900_000
+MAX_PDF_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
+# Batch: the whole JSON body is capped at 5 MB.
 MAX_BATCH_BODY_BYTES = 5 * 1024 * 1024
 BATCH_FREE_MAX = 3
 BATCH_PRO_MAX = 25
@@ -113,7 +116,7 @@ def structured_size_error(path: str = "") -> dict[str, Any]:
     if path in PDF_PATHS:
         return rejected_result(DocumentRejected(413, "PDF-SIZE-01", f"Upload exceeds {MAX_PDF_REQUEST_BYTES:,} bytes; PDFs are limited to {MAX_PDF_BYTES:,} bytes (5 MB)."))
     return rejected_result(
-        DocumentRejected(413, "XML-SIZE-01", f"Request body exceeds {MAX_REQUEST_BODY_BYTES:,} bytes; XML is limited to {MAX_XML_BYTES:,} bytes (1 MB).")
+        DocumentRejected(413, "XML-SIZE-01", f"Request body exceeds {MAX_REQUEST_BODY_BYTES:,} bytes; XML is limited to {MAX_XML_BYTES:,} bytes (5 MB).")
     )
 
 
@@ -263,7 +266,11 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
 
     app = FastAPI(
         title="EuroInvoice Shield API",
-        description="XXE-safe deterministic validator for EN 16931 UBL/CII, XRechnung, ZUGFeRD, Factur-X, KSeF FA(2), Facturae and Veri*factu.",
+        description=(
+            "Public Beta. XXE-safe, deterministic structural and business-rule pre-check for EN 16931 UBL/CII, XRechnung, "
+            "ZUGFeRD, Factur-X, KSeF FA(2)/FA(3), Facturae and Veri*factu. It does not yet run the official XSD and "
+            "Schematron artefacts, so a PASS is not an official compliance verdict: confirm with the official validators."
+        ),
         version=__version__,
         docs_url="/docs",
         redoc_url=None,
@@ -383,6 +390,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "rule_count": len(RULES),
             "supported_profiles": [{"key": k, "label": v} for k, v in SUPPORTED_PROFILES.items()],
             "max_xml_bytes": MAX_XML_BYTES,
+            "max_request_body_bytes": MAX_REQUEST_BODY_BYTES,
+            "verdict_scope": "structural and business-rule pre-check (Public Beta); not an official XSD/Schematron compliance verdict",
             "max_pdf_bytes": MAX_PDF_BYTES,
             "batch": {"free_max_invoices": BATCH_FREE_MAX, "pro_max_invoices": BATCH_PRO_MAX, "max_body_bytes": MAX_BATCH_BODY_BYTES},
             "database": "ok" if database.ping() else "error",
@@ -429,14 +438,14 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             return await request.body(), profile
         if ctype in ("multipart/form-data", "application/x-www-form-urlencoded"):
             try:
-                form = await request.form(max_files=1, max_fields=10)
+                form = await request.form(max_files=1, max_fields=10, max_part_size=MAX_REQUEST_BODY_BYTES)
             except Exception:
                 return api_error(400, "Malformed form body.")
             upload = form.get("file")
             prof = form.get("profile") or profile
             prof = prof if isinstance(prof, str) else "auto"
             if isinstance(upload, UploadFile):
-                content = await upload.read(MAX_XML_BYTES + 1)
+                content = await upload.read(max(MAX_XML_BYTES, MAX_PDF_BYTES) + 1)
                 if content:
                     return content, prof
             text = form.get("xml")
@@ -452,7 +461,10 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         if isinstance(payload, JSONResponse):
             return payload
         xml, profile = payload
-        status_code, result = validate_document(xml, profile[:32])
+        if isinstance(xml, bytes) and looks_like_pdf(xml[:1024]):  # a Factur-X / ZUGFeRD PDF sent to the XML endpoint
+            status_code, result = await validate_pdf_bytes(xml, profile)
+        else:
+            status_code, result = validate_document(xml, profile[:32])
         return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
 
     async def validate_pdf_bytes(data: bytes, profile: str) -> tuple[int, dict[str, Any]]:
@@ -462,7 +474,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             result = rejected_result(DocumentRejected(exc.status_code, exc.rule_id, exc.message))
             result["pdf_extraction"] = empty_pdf_meta(len(data))
             return exc.status_code, result
-        status_code, result = validate_document(extraction.xml, (profile or "auto")[:32])
+        status_code, result = validate_document(extraction.xml, (profile or "auto")[:32],
+                                                hybrid_pdf_issues=extraction.conformance_issues())
         result["pdf_extraction"] = extraction.metadata()
         return status_code, result
 
@@ -476,7 +489,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             data = await request.body()
         elif ctype == "multipart/form-data":
             try:
-                form = await request.form(max_files=1, max_fields=10)
+                form = await request.form(max_files=1, max_fields=10, max_part_size=MAX_REQUEST_BODY_BYTES)
             except Exception:
                 return api_error(400, "Malformed multipart body.")
             upload = form.get("file")
@@ -577,7 +590,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         enforce_rate_limit(request, "validate", cfg.rate_limit_validate_rpm)
         if request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
             try:
-                form = await request.form(max_files=1, max_fields=10)
+                form = await request.form(max_files=1, max_fields=10, max_part_size=MAX_REQUEST_BODY_BYTES)
             except Exception:
                 form = None
             upload = form.get("file") if form is not None else None
@@ -667,14 +680,16 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         lines = [
             "# EuroInvoice Shield by VelaGrid",
             "",
-            "> XXE-safe, deterministic validator for European B2B e-invoices: EN 16931 UBL 2.1 and CII, "
-            "XRechnung 3.0, ZUGFeRD 2.x, Factur-X 1.0, Polish KSeF FA(2), Spanish Facturae and Veri*factu. "
-            "Exact Decimal VAT math, IBAN mod-97, BIC, EU VAT ID, NIP mod-11 and NIF/CIF checks.",
+            "> Public Beta. Hosted, XXE-safe structural and business-rule pre-check for European B2B e-invoices: "
+            "EN 16931 UBL 2.1 and CII, XRechnung 3.0, ZUGFeRD 2.x, Factur-X 1.0 (XML or PDF/A-3), Polish KSeF FA(2)/FA(3), "
+            "Spanish Facturae and Veri*factu. Exact Decimal VAT math, Veri*factu hash-chain recomputation, and advisory "
+            "IBAN / BIC / VAT ID / NIF checksums. It does not yet execute the official XSD and Schematron artefacts, so a "
+            "PASS is not an official compliance verdict: verify independently with the official validators (e.g. KoSIT).",
             "",
             f"Canonical site: {base}/",
             "",
             "## Pages",
-            f"- [Validator]({base}/): paste or upload an e-invoice XML and get a scored report",
+            f"- [Validator]({base}/): paste or upload an e-invoice XML or Factur-X / ZUGFeRD PDF and get a scored pre-check report",
             f"- [Rule reference]({base}/rules): every check with its EN 16931 / national source",
             f"- [Country mandates]({base}/mandates): e-invoicing timelines, formats and rules for DE, FR, PL, ES",
             f"- [Sitemap]({base}/sitemap.xml)",
@@ -686,7 +701,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "",
             "## API",
             f"- [Health]({base}/api/v1/health): status, rule count, supported profiles",
-            f"- POST {base}/api/v1/validate: JSON {{\"xml\": \"...\", \"profile\": \"auto\"}}, raw application/xml, or multipart 'file'",
+            f"- POST {base}/api/v1/validate: JSON {{\"xml\": \"...\", \"profile\": \"auto\"}}, raw application/xml, or multipart 'file' "
+            "(XML ≤ 5 MB; a Factur-X / ZUGFeRD PDF uploaded here is routed to PDF extraction)",
             f"- POST {base}/api/v1/validate-pdf: Factur-X / ZUGFeRD PDF/A-3 (multipart 'file' or raw application/pdf, ≤ 5 MB); "
             "extracts the embedded XML safely and returns the report plus pdf_extraction metadata",
             f"- POST {base}/api/v1/validate/batch: JSON {{\"invoices\": [{{\"id\", \"xml\", \"profile\"}}]}}; "

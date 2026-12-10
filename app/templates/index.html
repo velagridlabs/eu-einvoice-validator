@@ -34,7 +34,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
     <div class="hero-copy">
       <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>EN 16931 · 2026 mandates</p>
       <h1>Validate EU <span class="nowrap">e-invoices</span> before they bounce</h1>
-      <p class="lede">XRechnung, Factur-X, KSeF, Veri*factu — checked to the cent.</p>
+      <p class="lede">Business-rule pre-check for XRechnung, Factur-X, KSeF, Veri*factu — VAT math to the cent.</p>
 
       <form class="validator card" id="validator-form" action="/validate" method="post" enctype="multipart/form-data">
         <input type="hidden" name="profile" value="auto">
@@ -69,7 +69,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
       </form>
     </div>
 
-    <div class="sandbox{{ ' is-user' if user_result }}" data-sandbox aria-label="Live compliance sandbox">
+    <div class="sandbox{{ ' is-user' if user_result }}" data-sandbox aria-label="Live pre-check sandbox">
       <div class="sb-bar">
         <span class="sb-dots" aria-hidden="true"><i></i><i></i><i></i></span>
         <span class="sb-path mono" data-sb-path>POST /api/v1/{{ 'validate-pdf' if user_pdf else 'validate' }}</span>
@@ -248,11 +248,11 @@ print(report[<span class="t-str">"status"</span>], report[<span class="t-str">"s
     </div>
 
     <div class="lead card" id="pricing">
-      <h3>Pro API &amp; Bridge access</h3>
+      <h3>Pro API access</h3>
       <ol class="steps">
         <li><span class="step-n mono">1</span>API key in one day</li>
-        <li><span class="step-n mono">2</span>Connect Stripe or WooCommerce</li>
-        <li><span class="step-n mono">3</span>Every invoice checked pre-send</li>
+        <li><span class="step-n mono">2</span>Batch 25 invoices per call</li>
+        <li><span class="step-n mono">3</span>Stripe &amp; WooCommerce bridges: waitlist</li>
       </ol>
       {% if lead_state == "ok" %}<p class="form-flash ok" role="status">Thanks, you're on the list.</p>{% elif lead_state == "invalid" %}<p class="form-flash err" role="alert">Check the email address.</p>{% endif %}
       <form class="lead-form" action="/api/v1/leads" method="post" data-lead-form novalidate>

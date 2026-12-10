@@ -1,12 +1,18 @@
 """XXE-safe, deterministic e-invoice validation engine.
 
 * Parsing: defusedxml with DTDs, entity declarations and external references forbidden.
-* Money: decimal.Decimal only, ROUND_HALF_UP to 2 places, ±0.01 tolerance.
-* Syntaxes: UBL 2.1, UN/CEFACT CII, KSeF FA(2), Facturae 3.2.x, AEAT Veri*factu.
+* Money: decimal.Decimal only, ROUND_HALF_UP to 2 places. Document totals (BR-CO-10/13/14/15/16) must match
+  exactly, as in the CEN EN 16931 Schematron; VAT category amounts (BR-S-09) use the official "< 1.00" rounding
+  tolerance; line and national arithmetic keep a ±0.01 rounding tolerance.
+* Syntaxes: UBL 2.1, UN/CEFACT CII, KSeF FA(2)/FA(3), Facturae 3.2.x, AEAT Veri*factu.
+
+This is a structural and business-rule pre-check. It does not execute the official XSD or Schematron artefacts,
+so a PASS here is not an official compliance verdict.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -33,14 +39,21 @@ from app.rules import RULES_BY_ID
 
 log = logging.getLogger(__name__)
 
-MAX_XML_BYTES = 1_048_576
+# 5 MiB of XML (real XRechnung/CEN examples with embedded attachments reach 3.3 MB) stays below the 6 MB
+# reverse-proxy cap with room for JSON/multipart framing. The tag guard bounds parse memory (~27 MB worst case).
+MAX_XML_BYTES = 5 * 1024 * 1024
+MAX_XML_TAGS = 300_000
 TOLERANCE = Decimal("0.01")
+EXACT = Decimal("0")
 CENT = Decimal("0.01")
+ONE = Decimal("1.00")
 
 NS_UBL_INVOICE = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
 NS_UBL_CREDIT = "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"
 NS_CII = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"
 NS_KSEF_FA2 = "http://crd.gov.pl/wzor/2023/06/29/12648/"
+NS_KSEF_FA3 = "http://crd.gov.pl/wzor/2025/06/25/13775/"
+KSEF_NAMESPACES = {NS_KSEF_FA2: "2", NS_KSEF_FA3: "3"}
 NS = {
     "cbc": "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
     "cac": "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
@@ -56,7 +69,7 @@ SUPPORTED_PROFILES: dict[str, str] = {
     "xrechnung": "XRechnung 3.0 (UBL or CII)",
     "zugferd": "ZUGFeRD 2.x (CII)",
     "facturx": "Factur-X 1.0 (CII)",
-    "ksef": "KSeF FA(2) · Poland",
+    "ksef": "KSeF FA(2) / FA(3) · Poland",
     "facturae": "Facturae 3.2.x · Spain",
     "verifactu": "Veri*factu RegistroAlta · Spain",
 }
@@ -65,7 +78,7 @@ PROFILE_FAMILY = {
     "facturx": "cii", "ksef": "ksef", "facturae": "facturae", "verifactu": "verifactu",
 }
 FAMILY_LABEL = {
-    "ubl": "UBL 2.1", "cii": "UN/CEFACT CII D16B", "ksef": "KSeF FA(2)",
+    "ubl": "UBL 2.1", "cii": "UN/CEFACT CII D16B", "ksef": "KSeF FA(2)/FA(3)",
     "facturae": "Facturae 3.2.x", "verifactu": "AEAT Veri*factu",
 }
 
@@ -84,15 +97,31 @@ UNTDID_1001_EN16931 = frozenset(
     875 876 877 935""".split()
 )
 FACTURX_PROFILES: dict[str, str] = {
+    # Factur-X 1.0 / ZUGFeRD 2.1+
     "urn:factur-x.eu:1p0:minimum": "MINIMUM",
     "urn:factur-x.eu:1p0:basicwl": "BASIC WL",
     "urn:cen.eu:en16931:2017#compliant#urn:factur-x.eu:1p0:basic": "BASIC",
     "urn:cen.eu:en16931:2017": "EN 16931",
     "urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended": "EXTENDED",
+    # ZUGFeRD 2.0 (2p0) profile URNs
+    "urn:zugferd.de:2p0:minimum": "MINIMUM",
+    "urn:zugferd.de:2p0:basicwl": "BASIC WL",
+    "urn:cen.eu:en16931:2017#compliant#urn:zugferd.de:2p0:basic": "BASIC",
+    "urn:cen.eu:en16931:2017#conformant#urn:zugferd.de:2p0:extended": "EXTENDED",
+    # ZUGFeRD 2.1+ XRECHNUNG profile (XRechnung 2.x and 3.x CIUS URNs)
     "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0": "XRECHNUNG",
 }
+FACTURX_XRECHNUNG_RE = re.compile(r"^urn:cen\.eu:en16931:2017#compliant#urn:(?:xeinkauf\.de|xoev-de):kosit:(?:standard:)?xrechnung_[23](?:\.\d+)?$")
+NO_LINE_TIERS = ("MINIMUM", "BASIC WL")
+# Payment means codes (UNTDID 4461) whose payee account BT-84 must be an IBAN: SEPA credit transfer.
+SEPA_CREDIT_TRANSFER = frozenset({"58"})
+IBAN_SHAPE_RE = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{10,30}$")
 XRECHNUNG_URN_RE = re.compile(r"urn:xeinkauf\.de:kosit:xrechnung_3\.\d")
-DECIMAL_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+XRECHNUNG_EXTENSION_RE = re.compile(r"#conformant#urn:xeinkauf\.de:kosit:extension:xrechnung_3\.\d")
+# xs:decimal lexical space: "64.", ".5", "+1.00" are all valid.
+DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+KSEF_NO_LINE_TYPES = frozenset({"KOR", "ZAL", "KOR_ZAL", "KOR_ROZ"})
+KSEF_SIMPLIFIED_TYPES = frozenset({"UPR"})
 KSEF_RATES = {"1": (Decimal("23"), Decimal("22")), "2": (Decimal("8"), Decimal("7")), "3": (Decimal("5"),)}
 
 
@@ -262,13 +291,17 @@ class Ctx:
         computed: Decimal | None,
         label: str,
         formula: str,
+        *,
+        tolerance: Decimal = TOLERANCE,
+        strict: bool = False,
     ) -> None:
+        """Compare two amounts. `strict` means |diff| < tolerance (EN 16931 BR-S-09 style), else |diff| <= tolerance."""
         if stated is None or computed is None:
             return
         diff = abs(stated - computed)
         self.check(
             rule_id,
-            diff <= TOLERANCE,
+            diff < tolerance if strict else diff <= tolerance,
             f"{label} is {fmt(stated)} but {formula} = {fmt(computed)} (off by {fmt(diff)})",
             location=label,
             expected=fmt(computed),
@@ -286,7 +319,10 @@ def _required(ctx: Ctx, rule_id: str, value: str | None, label: str) -> bool:
 def parse_xml(data: bytes | str) -> Element:
     raw = data.encode("utf-8") if isinstance(data, str) else data
     if len(raw) > MAX_XML_BYTES:
-        raise DocumentRejected(413, "XML-SIZE-01", f"XML is {len(raw):,} bytes; the limit is {MAX_XML_BYTES:,} bytes (1 MB).")
+        raise DocumentRejected(413, "XML-SIZE-01", f"XML is {len(raw):,} bytes; the limit is {MAX_XML_BYTES:,} bytes (5 MB).")
+    tags = raw.count(b"<")
+    if tags > MAX_XML_TAGS:
+        raise DocumentRejected(413, "XML-SIZE-01", f"XML has {tags:,} markup tags; the limit is {MAX_XML_TAGS:,} (parse-memory guard).")
     raw = raw.lstrip(b"\xef\xbb\xbf").lstrip()
     if not raw:
         raise DocumentRejected(422, "XML-WF-01", "The XML payload is empty.")
@@ -310,7 +346,7 @@ def detect_family(root: Element) -> str | None:
         return "ubl"
     if ns == NS_CII and name == "CrossIndustryInvoice":
         return "cii"
-    if ns == NS_KSEF_FA2 and name == "Faktura":
+    if ns in KSEF_NAMESPACES and name == "Faktura":
         return "ksef"
     if name == "Facturae" and "facturae" in ns.lower():
         return "facturae"
@@ -397,11 +433,14 @@ def extract_ubl(root: Element) -> dict[str, Any]:
         {
             "code": ntext(pm, "cbc:PaymentMeansCode"),
             "iban": ntext(pm, "cac:PayeeFinancialAccount/cbc:ID"),
+            "iban_element": False,  # UBL BT-84 is a generic account identifier (IBAN or proprietary)
             "bic": ntext(pm, "cac:PayeeFinancialAccount/cac:FinancialInstitutionBranch/cbc:ID"),
         }
         for pm in root.findall("cac:PaymentMeans", NS)
     ]
     lmt = root.find("cac:LegalMonetaryTotal", NS)
+    # XRechnung Extension third-party payments (BG-DEX-09, BT-DEX-002) are added to the amount due (BR-DEX-09).
+    third_party = [ntext(pp, "cbc:PaidAmount") for pp in root.findall("cac:PrepaidPayment", NS)]
     return {
         "syntax": "ubl",
         "customization": ntext(root, "cbc:CustomizationID"),
@@ -428,6 +467,7 @@ def extract_ubl(root: Element) -> dict[str, Any]:
             "rounding": ntext(lmt, "cbc:PayableRoundingAmount"),
             "payable": ntext(lmt, "cbc:PayableAmount"),
         },
+        "third_party": third_party,
         "paths": {
             "id": "cbc:ID", "issue_date": "cbc:IssueDate", "type_code": "cbc:InvoiceTypeCode",
             "currency": "cbc:DocumentCurrencyCode", "line": "LegalMonetaryTotal/LineExtensionAmount",
@@ -507,6 +547,7 @@ def extract_cii(root: Element) -> dict[str, Any]:
                 {
                     "code": ntext(pm, "ram:TypeCode"),
                     "iban": ntext(pm, "ram:PayeePartyCreditorFinancialAccount/ram:IBANID"),
+                    "iban_element": True,  # CII <IBANID> carries an IBAN by definition (others use ProprietaryID)
                     "bic": ntext(pm, "ram:PayeeSpecifiedCreditorFinancialInstitution/ram:BICID"),
                 }
             )
@@ -550,12 +591,24 @@ def extract_cii(root: Element) -> dict[str, Any]:
 # --------------------------------------------------------------------------- shared checks
 
 
-def check_iban_bic(ctx: Ctx, iban: str | None, bic: str | None, iban_path: str, bic_path: str) -> None:
+def check_iban_bic(ctx: Ctx, iban: str | None, bic: str | None, iban_path: str, bic_path: str,
+                   *, iban_required: str | None = None, iban_element: bool = False) -> None:
+    """IBAN/BIC checks. Checksum failures are warnings (IBAN-MOD97, BIC-FMT-01): official validators do not run
+    them and test suites use placeholders. A value that is not an IBAN at all is an error (IBAN-FMT-01) when
+    `iban_required` names the reason the account must be an IBAN (SEPA credit transfer), and a warning when the
+    element is merely named IBAN (`iban_element`: CII IBANID, Facturae IBAN) without a SEPA requirement."""
     if iban:
         compact = re.sub(r"\s", "", iban).upper()
-        if re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]+", compact):
+        if IBAN_SHAPE_RE.fullmatch(compact):
             ok, reason = iban_is_valid(compact)
             ctx.check("IBAN-MOD97", ok, f"IBAN {compact} is invalid: {reason}", location=iban_path, actual=compact)
+        elif iban_required:
+            ctx.check("IBAN-FMT-01", False, f"{iban_required}, but '{iban.strip()[:60]}' is not an IBAN "
+                      "(two-letter country code, two check digits, 10–30 letters/digits)", location=iban_path,
+                      expected="IBAN, e.g. DE75512108001245126199", actual=iban.strip()[:60])
+        elif iban_element:
+            ctx.check("IBAN-MOD97", False, f"{iban_path} holds '{iban.strip()[:60]}', which is not an IBAN; "
+                      "use a proprietary account element for non-IBAN accounts", location=iban_path, actual=iban.strip()[:60])
     if bic:
         ok, reason = bic_is_valid(bic)
         ctx.check("BIC-FMT-01", ok, f"BIC {bic} is invalid: {reason}", location=bic_path, actual=bic)
@@ -577,7 +630,7 @@ def check_vat_id(ctx: Ctx, vat: str | None, who: str, bt: str) -> None:
     ctx.check("VAT-FMT-01", ok, f"{who} VAT ID {vat}: {reason}", location=bt, actual=vat)
 
 
-def run_en16931(ctx: Ctx, inv: dict[str, Any], *, lines_required: bool = True) -> None:
+def run_en16931(ctx: Ctx, inv: dict[str, Any], *, lines_required: bool = True, tier: str | None = None) -> None:
     paths = inv["paths"]
     _required(ctx, "BR-01", inv["customization"], "Specification identifier (BT-24)")
     _required(ctx, "BR-02", inv["id"], f"Invoice number BT-1 ({paths['id']})")
@@ -599,11 +652,16 @@ def run_en16931(ctx: Ctx, inv: dict[str, Any], *, lines_required: bool = True) -
     check_vat_id(ctx, seller.get("vat"), "Seller", "BT-31")
     check_vat_id(ctx, buyer.get("vat"), "Buyer", "BT-48")
 
+    # BR-49 applies only when payment instructions (BG-16) are present: an invoice without them is valid.
     payments = inv["payments"]
-    ctx.check("BR-49", bool(payments) and all(p.get("code") for p in payments),
-              "No payment means type code (BT-81) was found", location="PaymentMeans")
+    if payments:
+        ctx.check("BR-49", all(p.get("code") for p in payments),
+                  "A payment instruction (BG-16) has no payment means type code (BT-81)", location="PaymentMeans")
     for p in payments:
-        check_iban_bic(ctx, p.get("iban"), p.get("bic"), paths["iban"], paths["bic"])
+        code = (p.get("code") or "").strip()
+        required = f"Payment means {code} (SEPA credit transfer) requires an IBAN in BT-84" if code in SEPA_CREDIT_TRANSFER else None
+        check_iban_bic(ctx, p.get("iban"), p.get("bic"), paths["iban"], paths["bic"], iban_required=required,
+                       iban_element=bool(p.get("iban_element")))
 
     # ---- line math
     lines = inv["lines"]
@@ -626,15 +684,19 @@ def run_en16931(ctx: Ctx, inv: dict[str, Any], *, lines_required: bool = True) -
         if qty is not None and price is not None and base_qty != 0:
             computed = q2(qty * price / base_qty + sum((c for c in charges if c is not None), Decimal("0"))
                           - sum((a for a in allowances if a is not None), Decimal("0")))
+            # Advisory (warning): EN 16931 has no core rule for BT-131 = BT-129 × BT-146 and suppliers may round prices.
             ctx.money_eq("CALC-LINE-01", net, computed, f"{label} net amount", f"{fmt(qty)} × {fmt(price)}" + (f" ÷ {fmt(base_qty)}" if base_qty != 1 else ""))
 
     t = {k: ctx.dec(v, f"{k} ({paths.get(k, k)})") for k, v in inv["totals"].items()}
     zero = Decimal("0")
+    # Document totals: exact equality after rounding to 2 decimals, as in the CEN EN 16931 Schematron.
     if lines and line_sum_ok:
-        ctx.money_eq("BR-CO-10", t["line"], line_sum, f"Sum of line net amounts BT-106 ({paths['line']})", "Σ line net amounts")
+        ctx.money_eq("BR-CO-10", t["line"], q2(line_sum), f"Sum of line net amounts BT-106 ({paths['line']})", "Σ line net amounts",
+                     tolerance=EXACT)
     if t["line"] is not None and t["tax_excl"] is not None:
         computed = t["line"] - (t["allow"] or zero) + (t["charge"] or zero)
-        ctx.money_eq("BR-CO-13", t["tax_excl"], computed, f"Total without VAT BT-109 ({paths['tax_excl']})", "BT-106 − BT-107 + BT-108")
+        ctx.money_eq("BR-CO-13", t["tax_excl"], q2(computed), f"Total without VAT BT-109 ({paths['tax_excl']})", "BT-106 − BT-107 + BT-108",
+                     tolerance=EXACT)
     sub_sum = zero
     sub_ok = bool(inv["subtotals"])
     for st in inv["subtotals"]:
@@ -647,16 +709,33 @@ def run_en16931(ctx: Ctx, inv: dict[str, Any], *, lines_required: bool = True) -
         else:
             sub_sum += amount
         if base is not None and amount is not None and rate is not None:
-            ctx.money_eq("BR-S-09", amount, q2(base * rate / Decimal("100")),
-                         f"VAT category {cat} {fmt(rate)}% amount", f"{fmt(base)} × {fmt(rate)}%")
+            # EN 16931 BR-S-09 (and BR-AA-09 & co.): |BT-117| must be within < 1.00 of round(|BT-116| × BT-119 %).
+            # A zero rate (Z, E, AE, K, G, O) requires an exact 0 tax amount (BR-Z-09, BR-E-09, …).
+            computed = q2(abs(base) * rate / Decimal("100"))
+            if rate == 0:
+                ctx.money_eq("BR-S-09", abs(amount), computed, f"VAT category {cat} {fmt(rate)}% amount",
+                             f"{fmt(base)} × {fmt(rate)}%", tolerance=EXACT)
+            else:
+                ctx.money_eq("BR-S-09", abs(amount), computed, f"VAT category {cat} {fmt(rate)}% amount",
+                             f"{fmt(base)} × {fmt(rate)}% (official tolerance: under 1.00)", tolerance=ONE, strict=True)
     if sub_ok and t["tax"] is not None:
-        ctx.money_eq("BR-CO-14", t["tax"], sub_sum, f"Total VAT BT-110 ({paths['tax']})", "Σ VAT category amounts")
+        ctx.money_eq("BR-CO-14", t["tax"], q2(sub_sum), f"Total VAT BT-110 ({paths['tax']})", "Σ VAT category amounts",
+                     tolerance=EXACT)
     if t["tax_excl"] is not None and t["tax_incl"] is not None:
-        ctx.money_eq("BR-CO-15", t["tax_incl"], t["tax_excl"] + (t["tax"] or zero),
-                     f"Total with VAT BT-112 ({paths['tax_incl']})", f"{fmt(t['tax_excl'])} + {fmt(t['tax'] or zero)}")
-    if t["tax_incl"] is not None and t["payable"] is not None:
-        ctx.money_eq("BR-CO-16", t["payable"], t["tax_incl"] - (t["prepaid"] or zero) + (t["rounding"] or zero),
-                     f"Amount due BT-115 ({paths['payable']})", "BT-112 − BT-113 + BT-114")
+        ctx.money_eq("BR-CO-15", t["tax_incl"], q2(t["tax_excl"] + (t["tax"] or zero)),
+                     f"Total with VAT BT-112 ({paths['tax_incl']})", f"{fmt(t['tax_excl'])} + {fmt(t['tax'] or zero)}",
+                     tolerance=EXACT)
+    if tier == "MINIMUM":  # MINIMUM carries no paid amount (BT-113) or rounding (BT-114), so BR-CO-16 cannot apply
+        ctx.info.append("MINIMUM profile has no paid / rounding amounts (BT-113, BT-114); BR-CO-16 skipped.")
+    elif t["tax_incl"] is not None and t["payable"] is not None:
+        formula = "BT-112 − BT-113 + BT-114"
+        extra = zero
+        if XRECHNUNG_EXTENSION_RE.search(inv["customization"] or "") and inv.get("third_party"):
+            amounts = [ctx.dec(a, "PrepaidPayment/PaidAmount (BT-DEX-002)") for a in inv["third_party"]]
+            extra = sum((a for a in amounts if a is not None), zero)
+            formula += " + Σ third-party payments BT-DEX-002 (XRechnung Extension BR-DEX-09)"
+        ctx.money_eq("BR-CO-16", t["payable"], q2(t["tax_incl"] - (t["prepaid"] or zero) + (t["rounding"] or zero) + extra),
+                     f"Amount due BT-115 ({paths['payable']})", formula, tolerance=EXACT)
 
 
 def run_xrechnung(ctx: Ctx, inv: dict[str, Any]) -> None:
@@ -676,8 +755,24 @@ def run_xrechnung(ctx: Ctx, inv: dict[str, Any]) -> None:
               "Buyer electronic address BT-49 (with schemeID) is missing", location="Buyer/EndpointID")
 
 
-def run_facturx(ctx: Ctx, inv: dict[str, Any]) -> str | None:
-    tier = FACTURX_PROFILES.get(inv["customization"] or "")
+def facturx_tier(guideline: str | None) -> str | None:
+    """Factur-X / ZUGFeRD 2.x profile name for a BT-24 guideline URN (ZUGFeRD 2.0 `2p0` URNs included)."""
+    guideline = (guideline or "").strip()
+    tier = FACTURX_PROFILES.get(guideline)
+    if tier is None and FACTURX_XRECHNUNG_RE.fullmatch(guideline):
+        tier = "XRECHNUNG"
+    return tier
+
+
+def is_french_facturx(key: str, inv: dict[str, Any]) -> bool:
+    """French Factur-X context (PDP / Chorus Pro routing): never German ZUGFeRD or generic EN 16931 / Peppol."""
+    if key != "facturx":
+        return False
+    return "FR" in ((inv["seller"].get("country") or "").upper(), (inv["buyer"].get("country") or "").upper())
+
+
+def run_facturx(ctx: Ctx, inv: dict[str, Any], key: str) -> str | None:
+    tier = facturx_tier(inv["customization"])
     ctx.check("FX-PROFILE-01", tier is not None, f"Guideline ID '{inv['customization'] or ''}' is not a Factur-X / ZUGFeRD profile URN",
               location="GuidelineSpecifiedDocumentContextParameter/ID", actual=inv["customization"])
     seller = inv["seller"]
@@ -686,33 +781,45 @@ def run_facturx(ctx: Ctx, inv: dict[str, Any]) -> str | None:
         ctx.check("FX-SIRET-01", ok, f"Seller {kind if kind != 'format' else 'SIREN/SIRET'} '{seller['legal_id']}' fails "
                   + ("the Luhn check" if kind != "format" else "the 9/14-digit format"),
                   location="SellerTradeParty/SpecifiedLegalOrganization/ID", actual=seller["legal_id"])
-    ctx.check("FX-BT10-01", bool(inv["buyer_reference"]), "Buyer reference BT-10 is missing — PDP / Chorus Pro cannot route the invoice",
-              location="ApplicableHeaderTradeAgreement/BuyerReference")
+    if is_french_facturx(key, inv) and tier not in NO_LINE_TIERS:
+        ctx.check("FX-BT10-01", bool(inv["buyer_reference"]),
+                  "Buyer reference BT-10 is missing — French public buyers on Chorus Pro / a PDP may not be able to route the invoice",
+                  location="ApplicableHeaderTradeAgreement/BuyerReference")
     return tier
 
 
-# --------------------------------------------------------------------------- KSeF FA(2)
+# --------------------------------------------------------------------------- KSeF FA(2) / FA(3)
+
+
+def ksef_variant(root: Element) -> str:
+    tag = root.tag if isinstance(root.tag, str) else ""
+    ns = tag[1:].split("}", 1)[0] if tag.startswith("{") else ""
+    return KSEF_NAMESPACES.get(ns, "2")
 
 
 def run_ksef(ctx: Ctx, root: Element) -> dict[str, Any]:
+    variant = ksef_variant(root)
     hdr = lchild(root, "Naglowek")
     form = lchild(hdr, "KodFormularza")
     ctx.check("KSEF-HDR-01",
-              form is not None and (form.text or "").strip() == "FA" and form.get("kodSystemowy") == "FA (2)"
-              and ltext(hdr, "WariantFormularza") == "2",
-              "Naglowek must declare KodFormularza FA with kodSystemowy=\"FA (2)\" and WariantFormularza 2",
+              form is not None and (form.text or "").strip() == "FA" and form.get("kodSystemowy") == f"FA ({variant})"
+              and ltext(hdr, "WariantFormularza") == variant,
+              f"Naglowek must declare KodFormularza FA with kodSystemowy=\"FA ({variant})\" and WariantFormularza {variant} "
+              f"(the FA({variant}) namespace)",
               location="Naglowek/KodFormularza")
     p1 = lpath(root, "Podmiot1/DaneIdentyfikacyjne")
     p2 = lpath(root, "Podmiot2/DaneIdentyfikacyjne")
     seller_nip, buyer_nip = ltext(p1, "NIP"), ltext(p2, "NIP")
+    fa = lchild(root, "Fa")
+    kind = (ltext(fa, "RodzajFaktury") or "").upper()
     _required(ctx, "BR-06", ltext(p1, "Nazwa"), "Podmiot1/DaneIdentyfikacyjne/Nazwa")
-    _required(ctx, "BR-07", ltext(p2, "Nazwa"), "Podmiot2/DaneIdentyfikacyjne/Nazwa")
+    if kind not in KSEF_SIMPLIFIED_TYPES:  # art. 106e ust. 5 pkt 3: simplified invoices (UPR) need no buyer name
+        _required(ctx, "BR-07", ltext(p2, "Nazwa"), "Podmiot2/DaneIdentyfikacyjne/Nazwa")
     ctx.check("KSEF-NIP-01", nip_is_valid(seller_nip), f"Seller NIP '{seller_nip or ''}' fails the mod-11 checksum",
               location="Podmiot1/DaneIdentyfikacyjne/NIP", actual=seller_nip)
     if buyer_nip:
         ctx.check("KSEF-NIP-02", nip_is_valid(buyer_nip), f"Buyer NIP '{buyer_nip}' fails the mod-11 checksum",
                   location="Podmiot2/DaneIdentyfikacyjne/NIP", actual=buyer_nip)
-    fa = lchild(root, "Fa")
     currency, p_1, p_2, p_15_raw = ltext(fa, "KodWaluty"), ltext(fa, "P_1"), ltext(fa, "P_2"), ltext(fa, "P_15")
     missing = [n for n, v in (("KodWaluty", currency), ("P_1", p_1), ("P_2", p_2), ("P_15", p_15_raw)) if not v]
     ctx.check("KSEF-FA-01", not missing, f"Fa is missing {', '.join(missing)}", location="Fa")
@@ -738,14 +845,26 @@ def run_ksef(ctx: Ctx, root: Element) -> dict[str, Any]:
         ctx.money_eq("KSEF-VAT-01", vat, best, f"P_14_{bucket}", f"P_13_{bucket} {fmt(net)} × {fmt(rates[candidates.index(best)])}%")
 
     lines = lchildren(fa, "FaWiersz")
-    ctx.check("BR-16", bool(lines), "Fa has no FaWiersz lines", location="Fa/FaWiersz")
+    if kind in KSEF_NO_LINE_TYPES:  # corrections and advance-payment invoices may legitimately carry no FaWiersz
+        if not lines:
+            ctx.info.append(f"RodzajFaktury {kind} carries no FaWiersz lines; line rules skipped.")
+    else:
+        ctx.check("BR-16", bool(lines), "Fa has no FaWiersz lines", location="Fa/FaWiersz")
     for ln in lines:
         nr = ltext(ln, "NrWierszaFa") or "?"
         qty = ctx.dec(ltext(ln, "P_8B"), f"FaWiersz {nr} P_8B")
         price = ctx.dec(ltext(ln, "P_9A"), f"FaWiersz {nr} P_9A")
+        discount = ctx.dec(ltext(ln, "P_10"), f"FaWiersz {nr} P_10")
         value = ctx.dec(ltext(ln, "P_11"), f"FaWiersz {nr} P_11")
         if qty is not None and price is not None and value is not None:
-            ctx.money_eq("KSEF-LINE-01", value, q2(qty * price), f"FaWiersz {nr} P_11", f"{fmt(qty)} × {fmt(price)}")
+            # P_10 ("kwoty opustów lub obniżek cen") is read as a line amount; the Ministry's own FA(2) example 4 uses
+            # it per unit (20 × (1000 − 100) = 18000), so both readings are accepted.
+            candidates = [(q2(qty * price), f"{fmt(qty)} × {fmt(price)}")]
+            if discount:
+                candidates = [(q2(qty * price - discount), f"{fmt(qty)} × {fmt(price)} − P_10 {fmt(discount)}"),
+                              (q2(qty * (price - discount)), f"{fmt(qty)} × ({fmt(price)} − P_10 {fmt(discount)})")]
+            computed, formula = min(candidates, key=lambda c: abs(c[0] - value))
+            ctx.money_eq("KSEF-LINE-01", value, computed, f"FaWiersz {nr} P_11", formula)
 
     p_15 = ctx.dec(p_15_raw, "Fa/P_15")
     if p_15 is not None and (nets or vats) and None not in nets.values() and None not in vats.values():
@@ -772,6 +891,16 @@ def _check_es_tax(ctx: Ctx, base: Decimal | None, rate: Decimal | None, amount: 
         ctx.money_eq("ES-VAT-01", amount, q2(base * rate / Decimal("100")), label, f"{fmt(base)} × {fmt(rate)}%")
 
 
+def spanish_resident(party: Element | None, tax_id: str | None) -> bool:
+    """Facturae ResidenceTypeCode: R = resident in Spain, U = EU resident, E = non-EU. A foreign VAT prefix
+    (e.g. FR…, PT…) on a party with no residence code also marks it as non-Spanish."""
+    code = ltext(party, "TaxIdentification/ResidenceTypeCode")
+    if code is not None:
+        return code.upper() == "R"
+    compact = re.sub(r"[\s.\-]", "", tax_id or "").upper()
+    return not (len(compact) > 2 and compact[:2].isalpha() and compact[:2] != "ES" and compact[:2] in VAT_PREFIXES)
+
+
 def run_facturae(ctx: Ctx, root: Element) -> dict[str, Any]:
     header, parties, invoices = lchild(root, "FileHeader"), lchild(root, "Parties"), lchild(root, "Invoices")
     missing = [n for n, v in (("FileHeader", header), ("Parties", parties), ("Invoices", invoices)) if v is None]
@@ -785,9 +914,11 @@ def run_facturae(ctx: Ctx, root: Element) -> dict[str, Any]:
     buyer_nif = ltext(buyer, "TaxIdentification/TaxIdentificationNumber")
     _required(ctx, "BR-06", party_name(seller), "SellerParty name")
     _required(ctx, "BR-07", party_name(buyer), "BuyerParty name")
-    ctx.check("ES-NIF-01", es_nif_kind(seller_nif) is not None, f"Seller NIF '{seller_nif or ''}' has a wrong control character",
-              location="SellerParty/TaxIdentification/TaxIdentificationNumber", actual=seller_nif)
-    if buyer_nif and ltext(buyer, "TaxIdentification/ResidenceTypeCode") in (None, "R"):
+    # Spanish NIF rules only for Spanish residents (ResidenceTypeCode R); E/U parties carry foreign tax IDs.
+    if spanish_resident(seller, seller_nif):
+        ctx.check("ES-NIF-01", es_nif_kind(seller_nif) is not None, f"Seller NIF '{seller_nif or ''}' has a wrong control character",
+                  location="SellerParty/TaxIdentification/TaxIdentificationNumber", actual=seller_nif)
+    if buyer_nif and spanish_resident(buyer, buyer_nif):
         ctx.check("ES-NIF-02", es_nif_kind(buyer_nif) is not None, f"Buyer NIF '{buyer_nif}' has a wrong control character",
                   location="BuyerParty/TaxIdentification/TaxIdentificationNumber", actual=buyer_nif)
     invoice = lchild(invoices, "Invoice")
@@ -802,15 +933,19 @@ def run_facturae(ctx: Ctx, root: Element) -> dict[str, Any]:
 
     tax_sum = Decimal("0")
     tax_ok = True
+    surcharge_sum = Decimal("0")
     for idx, tax in enumerate(lchildren(lchild(invoice, "TaxesOutputs"), "Tax"), start=1):
         rate = ctx.dec(ltext(tax, "TaxRate"), f"TaxesOutputs/Tax[{idx}]/TaxRate")
         base = ctx.dec(ltext(tax, "TaxableBase/TotalAmount"), f"Tax[{idx}]/TaxableBase")
         amount = ctx.dec(ltext(tax, "TaxAmount/TotalAmount"), f"Tax[{idx}]/TaxAmount")
+        # Recargo de equivalencia: part of TotalTaxOutputs (Facturae 3.2.x InvoiceTotals definition).
+        surcharge = ctx.dec(ltext(tax, "EquivalenceSurchargeAmount/TotalAmount"), f"Tax[{idx}]/EquivalenceSurchargeAmount")
         _check_es_tax(ctx, base, rate, amount, f"Tax[{idx}] TaxAmount")
         if amount is None:
             tax_ok = False
         else:
             tax_sum += amount
+        surcharge_sum += surcharge or Decimal("0")
     lines = lchildren(lchild(invoice, "Items"), "InvoiceLine")
     ctx.check("BR-16", bool(lines), "Items has no InvoiceLine", location="Items/InvoiceLine")
     for idx, ln in enumerate(lines, start=1):
@@ -825,15 +960,51 @@ def run_facturae(ctx: Ctx, root: Element) -> dict[str, Any]:
     withheld = ctx.dec(ltext(totals, "TotalTaxesWithheld"), "InvoiceTotals/TotalTaxesWithheld") or Decimal("0")
     total = ctx.dec(ltext(totals, "InvoiceTotal"), "InvoiceTotals/InvoiceTotal")
     if tax_ok and outputs is not None:
-        ctx.money_eq("ES-SUM-01", outputs, tax_sum, "TotalTaxOutputs", "Σ TaxesOutputs amounts")
+        ctx.money_eq("ES-SUM-01", outputs, tax_sum + surcharge_sum, "TotalTaxOutputs",
+                     "Σ TaxesOutputs amounts" + (f" + Σ equivalence surcharge {fmt(surcharge_sum)}" if surcharge_sum else ""))
     if before is not None and outputs is not None and total is not None:
         ctx.money_eq("ES-SUM-01", total, before + outputs - withheld, "InvoiceTotal",
                      "TotalGrossAmountBeforeTaxes + TotalTaxOutputs − TotalTaxesWithheld")
     for acct in root.iter():
         if local(acct.tag) == "AccountToBeCredited":
-            check_iban_bic(ctx, ltext(acct, "IBAN"), ltext(acct, "BIC"), "AccountToBeCredited/IBAN", "AccountToBeCredited/BIC")
+            check_iban_bic(ctx, ltext(acct, "IBAN"), ltext(acct, "BIC"), "AccountToBeCredited/IBAN", "AccountToBeCredited/BIC",
+                           iban_element=True)
     return {"id": number, "issue_date": issue, "currency": currency, "seller": party_name(seller),
             "buyer": party_name(buyer), "payable": fmt(total)}
+
+
+def verifactu_alta_hash_input(record: Element, idf: Element | None) -> str | None:
+    """AEAT 'huella' input for a RegistroAlta (Orden HAC/1177/2024 hash spec): `key=value` pairs joined by `&`,
+    values trimmed, `Huella=` holding the previous record's hash (empty for the first record)."""
+    gen = ltext(record, "FechaHoraHusoGenRegistro")
+    if gen is None:
+        return None
+    previous = ltext(record, "Encadenamiento/RegistroAnterior/Huella") or ""
+    fields = (
+        ("IDEmisorFactura", ltext(idf, "IDEmisorFactura")), ("NumSerieFactura", ltext(idf, "NumSerieFactura")),
+        ("FechaExpedicionFactura", ltext(idf, "FechaExpedicionFactura")), ("TipoFactura", ltext(record, "TipoFactura")),
+        ("CuotaTotal", ltext(record, "CuotaTotal")), ("ImporteTotal", ltext(record, "ImporteTotal")),
+        ("Huella", previous), ("FechaHoraHusoGenRegistro", gen),
+    )
+    return "&".join(f"{k}={v or ''}" for k, v in fields)
+
+
+def check_verifactu_huella(ctx: Ctx, record: Element, idf: Element | None, huella: str) -> None:
+    upper = huella.upper()
+    if len(set(upper)) == 1:
+        ctx.add("VF-HASH-02", f"Huella {upper[:8]}… is a degenerate placeholder (one repeated character), not a real "
+                "SHA-256 chain hash", location="Huella", actual=huella)
+        return
+    data = verifactu_alta_hash_input(record, idf)
+    if data is None:
+        ctx.info.append("Huella integrity not recomputed: FechaHoraHusoGenRegistro is missing.")
+        return
+    expected = hashlib.sha256(data.encode("utf-8")).hexdigest().upper()
+    ctx.check("VF-HASH-02", upper == expected,
+              f"Huella does not match the AEAT SHA-256 of this record's IDEmisorFactura, NumSerieFactura, "
+              f"FechaExpedicionFactura, TipoFactura, CuotaTotal, ImporteTotal, previous Huella and "
+              f"FechaHoraHusoGenRegistro — a field changed after hashing, or the hash is wrong",
+              location="Huella", expected=expected, actual=upper)
 
 
 def run_verifactu(ctx: Ctx, record: Element) -> dict[str, Any]:
@@ -861,23 +1032,26 @@ def run_verifactu(ctx: Ctx, record: Element) -> dict[str, Any]:
     sums_ok = True
     for idx, det in enumerate(lchildren(desglose, "DetalleDesglose"), start=1):
         rate = ctx.dec(ltext(det, "TipoImpositivo"), f"DetalleDesglose[{idx}]/TipoImpositivo")
-        base = ctx.dec(ltext(det, "BaseImponibleOImporteNoSujeto"), f"DetalleDesglose[{idx}]/BaseImponibleOImporteNoSujeto")
+        base = ctx.dec(ltext(det, "BaseImponibleOimporteNoSujeto"), f"DetalleDesglose[{idx}]/BaseImponibleOimporteNoSujeto")
         cuota = ctx.dec(ltext(det, "CuotaRepercutida"), f"DetalleDesglose[{idx}]/CuotaRepercutida")
+        # Recargo de equivalencia is part of CuotaTotal and ImporteTotal.
+        recargo = ctx.dec(ltext(det, "CuotaRecargoEquivalencia"), f"DetalleDesglose[{idx}]/CuotaRecargoEquivalencia")
         _check_es_tax(ctx, base, rate, cuota, f"DetalleDesglose[{idx}]/CuotaRepercutida")
         if base is None:
             sums_ok = False
         else:
             base_sum += base
-        cuota_sum += cuota or Decimal("0")
+        cuota_sum += (cuota or Decimal("0")) + (recargo or Decimal("0"))
     cuota_total = ctx.dec(ltext(record, "CuotaTotal"), "CuotaTotal")
     importe_total = ctx.dec(ltext(record, "ImporteTotal"), "ImporteTotal")
     if sums_ok and cuota_total is not None:
-        ctx.money_eq("ES-SUM-01", cuota_total, cuota_sum, "CuotaTotal", "Σ CuotaRepercutida")
+        ctx.money_eq("ES-SUM-01", cuota_total, cuota_sum, "CuotaTotal", "Σ CuotaRepercutida + Σ CuotaRecargoEquivalencia")
     if sums_ok and importe_total is not None:
         ctx.money_eq("ES-SUM-01", importe_total, base_sum + cuota_sum, "ImporteTotal", "Σ bases + Σ cuotas")
     huella = ltext(record, "Huella")
-    ctx.check("VF-HASH-01", bool(huella and re.fullmatch(r"[0-9A-Fa-f]{64}", huella)),
-              "Huella is missing or not a 64-character SHA-256 hex digest", location="Huella", actual=huella)
+    if ctx.check("VF-HASH-01", bool(huella and re.fullmatch(r"[0-9A-Fa-f]{64}", huella)),
+                 "Huella is missing or not a 64-character SHA-256 hex digest", location="Huella", actual=huella):
+        check_verifactu_huella(ctx, record, idf, huella or "")
     return {"id": number, "issue_date": issued, "currency": "EUR", "seller": ltext(record, "NombreRazonEmisor"),
             "buyer": ltext(dest, "NombreRazon"), "payable": fmt(importe_total)}
 
@@ -920,7 +1094,7 @@ def _cii_profile(inv: dict[str, Any]) -> tuple[str, str]:
     country = (inv["seller"].get("country") or "").upper()
     if XRECHNUNG_URN_RE.search(guideline):
         return "xrechnung", "XRechnung 3.0 (CII)"
-    tier = FACTURX_PROFILES.get(guideline)
+    tier = facturx_tier(guideline)
     if "factur-x" in guideline or "zugferd" in guideline or (tier and country in ("FR", "DE")):
         if country == "DE" or "zugferd" in guideline:
             return "zugferd", f"ZUGFeRD 2.x · {tier or 'unknown profile'}"
@@ -938,8 +1112,12 @@ def _ubl_profile(inv: dict[str, Any]) -> tuple[str, str]:
     return "en16931-ubl", f"EN 16931 (UBL 2.1 {kind})"
 
 
-def validate_document(data: bytes | str, profile: str = "auto") -> tuple[int, dict[str, Any]]:
-    """Validate an XML payload. Returns (http_status, result). Never raises for bad input."""
+def validate_document(data: bytes | str, profile: str = "auto", *,
+                      hybrid_pdf_issues: list[tuple[str, str]] | None = None) -> tuple[int, dict[str, Any]]:
+    """Validate an XML payload. Returns (http_status, result). Never raises for bad input.
+
+    `hybrid_pdf_issues` is set (possibly empty) when the XML came out of a Factur-X / ZUGFeRD PDF: packaging defects
+    found by the extractor are reported, and a non-CII payload is flagged (hybrids must embed UN/CEFACT CII)."""
     started = time.perf_counter()
     profile = (profile or "auto").strip().lower()
     try:
@@ -947,7 +1125,7 @@ def validate_document(data: bytes | str, profile: str = "auto") -> tuple[int, di
     except DocumentRejected as exc:
         return exc.status_code, rejected_result(exc, started)
     try:
-        return 200, _validate_tree(root, profile, started)
+        return 200, _validate_tree(root, profile, started, hybrid_pdf_issues)
     except DocumentRejected as exc:
         return exc.status_code, rejected_result(exc, started)
     except Exception:  # pragma: no cover - defensive: malformed-but-parseable input must never 500
@@ -955,11 +1133,17 @@ def validate_document(data: bytes | str, profile: str = "auto") -> tuple[int, di
         return 422, rejected_result(DocumentRejected(422, "XML-WF-01", "The document structure could not be processed."), started)
 
 
-def _validate_tree(root: Element, profile: str, started: float) -> dict[str, Any]:
+def _validate_tree(root: Element, profile: str, started: float,
+                   hybrid_pdf_issues: list[tuple[str, str]] | None = None) -> dict[str, Any]:
     family = detect_family(root)
     if family is None:
-        raise DocumentRejected(422, "XML-FMT-01", f"Unrecognised root element <{local(root.tag)}>; expected UBL, CII, KSeF FA(2), Facturae or Veri*factu.")
+        raise DocumentRejected(422, "XML-FMT-01", f"Unrecognised root element <{local(root.tag)}>; expected UBL, CII, KSeF FA(2)/FA(3), Facturae or Veri*factu.")
     ctx = Ctx()
+    if hybrid_pdf_issues is not None:
+        for rule_id, message in hybrid_pdf_issues:
+            ctx.add(rule_id, message, location="PDF /EmbeddedFiles")
+        ctx.check("PDF-XML-02", family == "cii", f"The PDF embeds {FAMILY_LABEL[family]} XML; Factur-X / ZUGFeRD hybrids must embed "
+                  "UN/CEFACT CII (send UBL as a plain XML file instead)", location="PDF /EmbeddedFiles", actual=family)
     result = _base_result(started)
     result["format_family"] = FAMILY_LABEL[family]
     if profile != "auto" and profile in PROFILE_FAMILY and family not in PROFILE_FAMILY[profile].split("|"):
@@ -975,21 +1159,21 @@ def _validate_tree(root: Element, profile: str, started: float) -> dict[str, Any
         key, label = _ubl_profile(inv) if family == "ubl" else _cii_profile(inv)
         if profile != "auto":
             key, label = profile, SUPPORTED_PROFILES[profile] + " (forced)"
-        tier = FACTURX_PROFILES.get(inv["customization"] or "")
-        lines_required = not (key in ("facturx", "zugferd") and tier in ("MINIMUM", "BASIC WL"))
+        tier = facturx_tier(inv["customization"]) if family == "cii" else None
+        lines_required = tier not in NO_LINE_TIERS
         if not lines_required:
             ctx.info.append(f"{tier} profile carries no invoice lines; line rules skipped.")
-        run_en16931(ctx, inv, lines_required=lines_required)
+        run_en16931(ctx, inv, lines_required=lines_required, tier=tier)
         if key == "xrechnung":
             run_xrechnung(ctx, inv)
         elif key in ("facturx", "zugferd"):
-            run_facturx(ctx, inv)
+            run_facturx(ctx, inv, key)
         result["document"] = {
             "id": inv["id"], "issue_date": inv["issue_date"], "currency": inv["currency"],
             "seller": inv["seller"].get("name"), "buyer": inv["buyer"].get("name"), "payable": inv["totals"]["payable"],
         }
     elif family == "ksef":
-        key, label = "ksef", "KSeF FA(2) · Poland"
+        key, label = "ksef", f"KSeF FA({ksef_variant(root)}) · Poland"
         result["document"] = run_ksef(ctx, root)
     elif family == "facturae":
         key, label = "facturae", "Facturae 3.2.x · Spain"

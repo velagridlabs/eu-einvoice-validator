@@ -46,7 +46,7 @@
   drop-zone `<textarea>` (paste or drop an `.xml` file) + file picker + `Validate XML` (cobalt) +
   quick sample chips (`XRechnung`, `Factur-X`, `KSeF`). No-JS fallback: form `POST /validate`
   renders the result server-side; sample chips are real links `/?sample=<id>`.
-- **Right:** *Live Compliance Sandbox* window (macOS-less, flat title bar with mono path
+- **Right:** *Live Pre-check Sandbox* window (macOS-less, flat title bar with mono path
   `POST /api/v1/validate`). Scenario tabs `XRechnung · Pass` / `Factur-X · 3 Errors` / `KSeF · NIP Fail`
   (counts are rendered from the real engine output, never hard-coded). Each tab swaps:
   animated semicircle **SVG gauge** (dash-offset transition 500ms + count-up number), status pill,
@@ -103,8 +103,8 @@
 - Security headers on every response: `nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`.
 - **XML safety:** `defusedxml` with `forbid_dtd=True, forbid_entities=True, forbid_external=True`;
-  XML ≤ 1 MiB (413), DOCTYPE/ENTITY → 400, malformed → 422 — all structured JSON, never 500.
-- **Money:** `decimal.Decimal` end-to-end, `ROUND_HALF_UP` to 2 places, tolerance ±0.01.
+  XML ≤ 5 MiB / 300k tags (413), DOCTYPE/ENTITY → 400, malformed → 422 — all structured JSON, never 500.
+- **Money:** `decimal.Decimal` end-to-end, `ROUND_HALF_UP` to 2 places; exact document totals, `BR-S-09` < 1.00, line math ±0.01.
 
 ## 8. Honesty rules
 - Every sample invoice carries `SYNTHETIC EXAMPLE` in the XML and in the UI.

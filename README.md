@@ -1,12 +1,15 @@
-# EuroInvoice Shield by VelaGrid — EU e-Invoice Validator & Bridge (MVP)
+# EuroInvoice Shield by VelaGrid — EU e-Invoice Pre-check (Public Beta)
 
 > **Public Beta:** Verify critical outputs independently while active hardening is underway.
+> EuroInvoice Shield is a fast structural and business-rule **pre-check**. It does not yet execute the official
+> XSD and Schematron artefacts (KoSIT / CEN / national schemas), so a `PASS` is not an official compliance verdict:
+> confirm with the official validators before regulatory submission.
 
 **Production:** <https://einvoice.velagridlabs.com> · API docs: <https://einvoice.velagridlabs.com/docs> ·
 [`llms.txt`](https://einvoice.velagridlabs.com/llms.txt)
 
-XXE-safe, deterministic validator for European B2B e-invoices with a live landing page, REST API and
-a pSEO rule reference. Design spec: [`DESIGN.md`](DESIGN.md).
+Hosted, XXE-safe, deterministic pre-check for European B2B e-invoices (XML or Factur-X / ZUGFeRD PDF) with a live
+landing page, REST API, batch API and a pSEO rule reference. Design spec: [`DESIGN.md`](DESIGN.md).
 
 | Syntax / profile | Detection | National checks |
 |---|---|---|
@@ -14,17 +17,28 @@ a pSEO rule reference. Design spec: [`DESIGN.md`](DESIGN.md).
 | EN 16931 UN/CEFACT CII (`CrossIndustryInvoice:100`) | root namespace | — |
 | XRechnung 3.0 (UBL or CII) | `CustomizationID` URN | `BR-DE-15` BT-10, Leitweg-ID MOD 97-10, BT-34 / BT-49 |
 | ZUGFeRD 2.x / Factur-X 1.0 | guideline URN + seller country | profile URN, SIREN/SIRET Luhn, BT-10 routing |
-| Polish KSeF FA(2) (`crd.gov.pl/wzor/2023/06/29/12648/`) | root namespace | header, NIP mod-11, `P_13_x`/`P_14_x`/`P_15`, line math |
-| Spanish Facturae 3.2.x | root `Facturae` | NIF/CIF/NIE, tax & totals |
-| Spanish Veri*factu `RegistroFacturacionAlta` | root / `RegistroAlta` | NIF, DD-MM-YYYY, cuota & totals, Huella |
+| Polish KSeF FA(2) / FA(3) (`crd.gov.pl/wzor/2023/06/29/12648/`, `…/2025/06/25/13775/`) | root namespace | header, NIP mod-11, `P_13_x`/`P_14_x`/`P_15`, line math incl. `P_10`; `KOR`/`ZAL`/`KOR_ZAL` without lines, `UPR` without buyer name |
+| Spanish Facturae 3.2.x | root `Facturae` | NIF/CIF/NIE (Spanish residents only), tax & totals incl. recargo de equivalencia |
+| Spanish Veri*factu `RegistroFacturacionAlta` | root / `RegistroAlta` | NIF, DD-MM-YYYY, cuota & totals, Huella format + AEAT SHA-256 chain-hash recomputation |
 
-Core rules: mandatory BTs (BT-1/2/3/5/24/27/44/81, BR-CO-26), exact `Decimal` math with ±0.01 tolerance and
-ROUND_HALF_UP (`CALC-LINE-01`, `BR-CO-10/13/14/15/16`, `BR-S-09`), EU VAT ID format + check digits
-(DE, FR, PL, IT, ES), IBAN mod-97, BIC ISO 9362. The full catalog (55 rules, including 5 PDF safety rules) is at `GET /api/v1/rules` and `/rules`.
+Core rules: mandatory BTs (BT-1/2/3/5/24/27/44, BR-CO-26), `BR-49` only when a payment instruction (BG-16) is present,
+exact `Decimal` math with ROUND_HALF_UP: document totals `BR-CO-10/13/14/15/16` must match exactly (as in the CEN
+Schematron), `BR-S-09` uses the official "under 1.00" rounding tolerance, line and national arithmetic keep ±0.01.
+A SEPA credit transfer (code 58) whose account is not an IBAN is an error (`IBAN-FMT-01`).
+
+Advisory **warnings** (never reject an invoice on their own, because official validators do not run them and official
+test suites use placeholder IDs): EU VAT ID check digits (`VAT-FMT-01`), IBAN mod-97 (`IBAN-MOD97`), BIC (`BIC-FMT-01`),
+Spanish NIF (`ES-NIF-01/02`), SIREN/SIRET Luhn (`FX-SIRET-01`) and line `qty × price` (`CALC-LINE-01`).
+The full catalog is at `GET /api/v1/rules` and `/rules`.
+
+Accuracy on the 608-file 2026-12-09 field-benchmark corpus (local re-score, T-039): officially valid XML accepted
+260/268 (was 47/268); the remaining 8 are deliberate (placeholder account numbers under SEPA code 58, Facturae /
+Veri*factu sample files whose totals do not add up). Schema, code-list and Schematron-only defects still need the
+official artefacts (T-029).
 
 ## Security model
 - All XML is parsed with `defusedxml` (`forbid_dtd=True, forbid_entities=True, forbid_external=True`).
-- XML > 1 MiB → `413`, DOCTYPE/ENTITY/external refs → `400` (`XML-SEC-01`), malformed → `422` (`XML-WF-01`),
+- XML > 5 MiB or > 300,000 markup tags (parse-memory guard) → `413`, DOCTYPE/ENTITY/external refs → `400` (`XML-SEC-01`), malformed → `422` (`XML-WF-01`),
   unknown root → `422` (`XML-FMT-01`). Always structured JSON, never `500`. Request bodies are capped by an ASGI middleware before parsing.
 - Strict CSP (`default-src 'self'`, no inline script/style, no CDNs), self-hosted OFL fonts, SHA-256
   `?v=` cache-busting with `immutable` caching, `nosniff`, `X-Frame-Options: DENY`, strict referrer policy.
@@ -32,11 +46,14 @@ ROUND_HALF_UP (`CALC-LINE-01`, `BR-CO-10/13/14/15/16`, `BR-S-09`), EU VAT ID for
 
 ## Factur-X / ZUGFeRD PDF/A-3 (`POST /api/v1/validate-pdf`)
 Upload a hybrid PDF as multipart `file` (optional `profile`, default `auto`) or as a raw `application/pdf` body.
+`POST /api/v1/validate` also accepts the PDF (it sniffs `%PDF-` and routes it here). All 50 ZUGFeRD / Factur-X PDFs of the
+field-benchmark corpus extract; packaging defects (non-standard attachment name, two invoice XMLs, UBL instead of CII)
+are reported as `PDF-XML-02`.
 [`app/pdf_extract.py`](app/pdf_extract.py) finds the embedded invoice (`factur-x.xml`, `zugferd-invoice.xml` /
 `ZUGFeRD-invoice.xml`, `xrechnung.xml`, `order-x.xml`, then any `.xml` / `text/xml` attachment in
 `/Names/EmbeddedFiles` or the catalog `/AF`) and hands the bytes to the same defusedxml engine, so an XXE hidden in
 a PDF attachment is still a `400 XML-SEC-01`. The response is the normal report plus
-`pdf_extraction: { pdf_bytes, embedded_xml_filename, embedded_xml_bytes, attachments_inspected, af_relationship, source }`.
+`pdf_extraction: { pdf_bytes, embedded_xml_filename, embedded_xml_bytes, attachments_inspected, af_relationship, source, standard_filename, invoice_attachments }`.
 
 | Guard | Limit | Result |
 |---|---|---|
@@ -44,7 +61,7 @@ a PDF attachment is still a `400 XML-SEC-01`. The response is the normal report 
 | Magic header | `%PDF-` in the first 1 KiB | `422 PDF-FMT-01` |
 | Encrypted / corrupt / unsupported filter | — | `422 PDF-FMT-01` |
 | No XML attachment | ≤ 20 file specs inspected | `422 PDF-XML-01` |
-| Decompression | XML ≤ 1 MB hard cap and ≤ max(256 KB, 25 × PDF size); own bounded inflater, `/Params /Size` pre-check, pypdf limits tightened | `413 PDF-BOMB-01` |
+| Decompression | XML ≤ 5 MB hard cap and ≤ max(256 KB, 25 × PDF size); own bounded inflater, `/Params /Size` pre-check, pypdf limits tightened | `413 PDF-BOMB-01` |
 | Parse time | 5 s wall clock (`PDF_EXTRACT_TIMEOUT_S`) in a killable forkserver child with an address-space rlimit, max 4 concurrent | `422 PDF-TIME-01` |
 
 The landing-page sandbox accepts `.xml` **or** `.pdf` (drop or pick); PDFs go to `/api/v1/validate-pdf`. Without JS the
@@ -133,8 +150,9 @@ docker compose up -d --build   # 127.0.0.1:3310 → 8000, non-root uid 10001, re
   `docker-compose.prod.yml` attaches it to the external `deploy_default` network shared with Caddy.
 - Reverse proxy: the shared Caddy (`deploy-caddy-1`, `/opt/deckme/deploy/Caddyfile`) gets the managed
   block in [`deploy/Caddyfile.einvoice`](deploy/Caddyfile.einvoice); Let's Encrypt over HTTP-01 through Cloudflare.
-  Since T-014 the block allows 6 MB request bodies (5 MB PDFs). `deploy-hel1.sh` only inserts the block when it
-  is missing, so an existing live block must be updated to `max_size 6MB` by hand before PDF uploads > 2 MB work.
+  Since T-014 the block allows 6 MB (6,000,000-byte) request bodies; the app caps XML/PDF uploads at 5,900,000 bytes
+  (5 MiB XML or PDF + framing) so its structured 413 always wins. `deploy-hel1.sh` only inserts the block when it is
+  missing, so an existing live block must be updated to `max_size 6MB` by hand before uploads > 2 MB work.
 - One-shot deploy: [`deploy/deploy-hel1.sh`](deploy/deploy-hel1.sh) (rsync → `.env` with a generated salt on
   first run → `compose up -d --build` → wait healthy → add Caddy block if missing → `caddy validate` + `reload` → public smoke).
 

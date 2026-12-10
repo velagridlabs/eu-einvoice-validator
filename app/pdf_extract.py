@@ -3,10 +3,11 @@
 Defense in depth — every limit fails closed with a structured `PdfRejected` (HTTP status + rule ID):
 
 * PDF payload ≤ 5 MB (413), `%PDF-` magic header within the first 1 KiB (422).
+* Embedded XML ≤ 5 MB (the same cap as a raw XML upload).
 * Encrypted, corrupt or attachment-less PDFs → 422 with a precise diagnostic.
 * At most 20 file specifications are inspected (`/Names/EmbeddedFiles` name tree + catalog `/AF`).
 * Only the chosen attachment is decoded, by our own bounded inflater (never pypdf's 75 MB default):
-  extracted XML ≤ 1 MB hard cap, and ≤ max(256 KiB, 25 × PDF size) — a compression-bomb ratio guard (413).
+  extracted XML ≤ 5 MB hard cap, and ≤ max(256 KiB, 25 × PDF size) — a compression-bomb ratio guard (413).
 * pypdf's own internal limits are tightened for the duration of the parse (`apply_configuration`).
 * Parsing runs in a short-lived forkserver child process with a wall-clock timeout and an address-space
   rlimit, so a pathological PDF can neither hang the event loop nor exhaust the web worker's memory.
@@ -31,7 +32,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 MAX_PDF_BYTES = 5 * 1024 * 1024
-MAX_EMBEDDED_XML_BYTES = 1_048_576
+MAX_EMBEDDED_XML_BYTES = 5 * 1024 * 1024  # same as validator.MAX_XML_BYTES
 RATIO_FLOOR_BYTES = 256 * 1024
 MAX_EXPANSION_RATIO = 25
 MAX_ATTACHMENTS_INSPECTED = 20
@@ -71,6 +72,19 @@ class PdfExtraction:
     attachments_inspected: int
     af_relationship: str | None
     source: str  # "EmbeddedFiles" | "AF"
+    standard_filename: bool = True  # factur-x.xml / zugferd-invoice.xml / xrechnung.xml / order-x.xml
+    invoice_attachments: int = 1  # attachments carrying a standard invoice filename
+
+    def conformance_issues(self) -> list[tuple[str, str]]:
+        """(rule_id, message) for hybrid-PDF packaging defects that do not stop the XML from being validated."""
+        issues = []
+        if not self.standard_filename:
+            issues.append(("PDF-XML-02", f"The invoice XML is embedded as '{self.embedded_xml_filename}'. Factur-X / ZUGFeRD 2.x "
+                           "receivers only look for factur-x.xml, zugferd-invoice.xml or xrechnung.xml."))
+        if self.invoice_attachments > 1:
+            issues.append(("PDF-XML-02", f"The PDF embeds {self.invoice_attachments} invoice XML files (for example ZUGFeRD 1 and 2 side by "
+                           f"side); a hybrid invoice must carry exactly one. Validated '{self.embedded_xml_filename}'."))
+        return issues
 
     def metadata(self) -> dict[str, Any]:
         meta = asdict(self)
@@ -214,7 +228,7 @@ def _inflate(raw: bytes, limit: int) -> bytes:
 
 
 def _bomb_message(limit: int) -> str:
-    return (f"Embedded XML expands beyond {limit:,} bytes (limit: 1 MB hard cap, or 25× the PDF size above 256 KB). "
+    return (f"Embedded XML expands beyond {limit:,} bytes (limit: 5 MB hard cap, or 25× the PDF size above 256 KB). "
             "Rejected as a potential decompression bomb.")
 
 
@@ -300,6 +314,7 @@ def extract_embedded_xml(data: bytes) -> PdfExtraction:
                 listed = ", ".join(sorted({(_filespec_name(s) or f or "unnamed") for s, f, _ in specs})[:5])
                 raise PdfRejected(422, "PDF-XML-01", f"No XML attachment found among {len(specs)} embedded file(s) ({listed}).")
             _rank_value, _i, spec, name, source = ranked[0]
+            invoice_names = {n.lower() for r, _, _, n, _ in ranked if r < 3}  # factur-x / zugferd-invoice / xrechnung
             xml = _decode_embedded(spec, limit)
             if not xml.strip():
                 raise PdfRejected(422, "PDF-XML-01", f"The embedded '{name}' attachment is empty.")
@@ -308,6 +323,7 @@ def extract_embedded_xml(data: bytes) -> PdfExtraction:
                 xml=xml, pdf_bytes=len(data), embedded_xml_filename=name or "embedded.xml",
                 embedded_xml_bytes=len(xml), attachments_inspected=min(total, MAX_ATTACHMENTS_INSPECTED),
                 af_relationship=_text(rel).lstrip("/") if rel is not None else None, source=source,
+                standard_filename=(name or "").lower() in STANDARD_FILENAMES, invoice_attachments=max(1, len(invoice_names)),
             )
     except PdfRejected:
         raise

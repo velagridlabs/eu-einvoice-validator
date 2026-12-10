@@ -62,7 +62,7 @@ VERIFACTU_VALID = """<?xml version="1.0" encoding="UTF-8"?>
   <sum1:Desglose>
     <sum1:DetalleDesglose>
       <sum1:ClaveRegimen>01</sum1:ClaveRegimen><sum1:CalificacionOperacion>S1</sum1:CalificacionOperacion>
-      <sum1:TipoImpositivo>21.00</sum1:TipoImpositivo><sum1:BaseImponibleOImporteNoSujeto>800.00</sum1:BaseImponibleOImporteNoSujeto><sum1:CuotaRepercutida>168.00</sum1:CuotaRepercutida>
+      <sum1:TipoImpositivo>21.00</sum1:TipoImpositivo><sum1:BaseImponibleOimporteNoSujeto>800.00</sum1:BaseImponibleOimporteNoSujeto><sum1:CuotaRepercutida>168.00</sum1:CuotaRepercutida>
     </sum1:DetalleDesglose>
   </sum1:Desglose>
   <sum1:CuotaTotal>168.00</sum1:CuotaTotal>
@@ -70,7 +70,7 @@ VERIFACTU_VALID = """<?xml version="1.0" encoding="UTF-8"?>
   <sum1:Encadenamiento><sum1:PrimerRegistro>S</sum1:PrimerRegistro></sum1:Encadenamiento>
   <sum1:FechaHoraHusoGenRegistro>2026-02-12T10:00:00+01:00</sum1:FechaHoraHusoGenRegistro>
   <sum1:TipoHuella>01</sum1:TipoHuella>
-  <sum1:Huella>3C464DAF61ACB827C65FDA19F352A4E3BDC2C640E9E9FC4CC058073F38F12F60</sum1:Huella>
+  <sum1:Huella>6DA2227A081D6195E8C6E70084D9338D7AE7FD667D56F387F7BE943227CAA0D5</sum1:Huella>
 </sum1:RegistroFacturacionAlta>
 """
 

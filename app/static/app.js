@@ -214,9 +214,9 @@
       return;
     }
     setPdf(null);
-    if (file.size > 1048576) {
+    if (file.size > 5 * 1048576) {
       textarea.value = "";
-      if (fileName) { fileName.textContent = "Over 1 MB"; }
+      if (fileName) { fileName.textContent = "Over 5 MB"; }
       return;
     }
     var reader = new FileReader();

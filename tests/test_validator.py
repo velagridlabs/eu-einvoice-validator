@@ -30,11 +30,12 @@ def test_xrechnung_sample_passes_100():
     assert {"BR-DE-15", "XR-LEITWEG-01", "XR-EADDR-01", "XR-EADDR-02", "BR-CO-15", "IBAN-MOD97"} <= set(r["passed_rules"])
 
 
-def test_facturx_sample_has_exactly_three_errors():
+def test_facturx_sample_has_two_errors_and_iban_warning():
     status, r = validate_document(FACTURX_BROKEN)
     assert status == 200
     assert r["status"] == "FAIL" and r["valid"] is False
-    assert ids(r) == ["BR-CO-15", "FX-BT10-01", "IBAN-MOD97"]
+    assert ids(r) == ["BR-CO-15", "FX-BT10-01"]
+    assert ids(r, "warnings") == ["IBAN-MOD97"]  # checksum failures are advisory since T-039
     assert r["profile_key"] == "facturx"
     br = next(e for e in r["errors"] if e["rule_id"] == "BR-CO-15")
     assert br["expected"] == "1381.20" and br["actual"] == "1318.20"
@@ -44,7 +45,7 @@ def test_ksef_sample_fails_nip_and_p15():
     status, r = validate_document(KSEF_BROKEN)
     assert status == 200
     assert ids(r) == ["KSEF-NIP-01", "KSEF-SUM-01"]
-    assert r["profile_key"] == "ksef" and r["format_family"] == "KSeF FA(2)"
+    assert r["profile_key"] == "ksef" and r["format_family"] == "KSeF FA(2)/FA(3)"
     p15 = next(e for e in r["errors"] if e["rule_id"] == "KSEF-SUM-01")
     assert (p15["expected"], p15["actual"]) == ("1230.00", "1320.00")
 
@@ -81,7 +82,7 @@ def test_facturx_bad_siren_and_profile_urn():
     broken = FACTURX_BROKEN.replace('schemeID="0002">123456782', 'schemeID="0002">123456789').replace(
         "<ram:ID>urn:cen.eu:en16931:2017</ram:ID>", "<ram:ID>urn:factur-x.eu:1p0:en16931</ram:ID>")
     _, r = validate_document(broken, "facturx")
-    assert {"FX-SIRET-01", "FX-PROFILE-01"} <= set(ids(r))
+    assert "FX-PROFILE-01" in ids(r) and "FX-SIRET-01" in ids(r, "warnings")
 
 
 def test_zugferd_detected_for_german_seller():
@@ -133,17 +134,17 @@ def test_facturae_valid_and_broken():
               .replace("<TotalAmount>168.00</TotalAmount>", "<TotalAmount>186.00</TotalAmount>")
               .replace("<InvoiceTotal>968.00", "<InvoiceTotal>986.00"))
     _, bad = validate_document(broken)
-    assert {"ES-NIF-01", "ES-VAT-01", "ES-SUM-01"} <= set(ids(bad))
+    assert {"ES-VAT-01", "ES-SUM-01"} <= set(ids(bad)) and "ES-NIF-01" in ids(bad, "warnings")
 
 
 def test_verifactu_valid_and_broken():
     _, ok = validate_document(VERIFACTU_VALID)
     assert ok["status"] == "PASS" and ok["profile_key"] == "verifactu", ok["errors"]
     broken = (VERIFACTU_VALID.replace("12-02-2026", "2026-02-12").replace("<sum1:ImporteTotal>968.00", "<sum1:ImporteTotal>986.00")
-              .replace("<sum1:NIF>12345678Z", "<sum1:NIF>12345678A").replace("3C464DAF61ACB827C65FDA19F352A4E3BDC2C640E9E9FC4CC058073F38F12F60", "abc"))
+              .replace("<sum1:NIF>12345678Z", "<sum1:NIF>12345678A").replace("6DA2227A081D6195E8C6E70084D9338D7AE7FD667D56F387F7BE943227CAA0D5", "abc"))
     _, bad = validate_document(broken)
-    assert {"ES-DATE-01", "ES-SUM-01", "ES-NIF-02"} <= set(ids(bad))
-    assert "VF-HASH-01" in ids(bad, "warnings")
+    assert {"ES-DATE-01", "ES-SUM-01"} <= set(ids(bad))
+    assert {"VF-HASH-01", "ES-NIF-02"} <= set(ids(bad, "warnings"))
 
 
 def test_profile_mismatch_reports_profile_01():
@@ -170,8 +171,9 @@ def test_round_half_up_not_bankers():
     assert q2(Decimal("1399.70") * Decimal("19") / 100) == Decimal("265.94")
 
 
-@pytest.mark.parametrize("payable,expected_ok", [("1665.65", True), ("1665.63", True), ("1665.66", False), ("1665.00", False)])
-def test_tolerance_boundary_is_one_cent(payable, expected_ok):
+@pytest.mark.parametrize("payable,expected_ok", [("1665.64", True), ("1665.640", True), ("1665.65", False), ("1665.63", False),
+                                                 ("1665.66", False), ("1665.00", False)])
+def test_br_co_16_requires_exact_equality(payable, expected_ok):
     xml = XRECHNUNG_VALID.replace('<cbc:PayableAmount currencyID="EUR">1665.64', f'<cbc:PayableAmount currencyID="EUR">{payable}')
     _, r = validate_document(xml)
     assert ("BR-CO-16" not in ids(r)) is expected_ok
@@ -181,7 +183,7 @@ def test_vat_category_and_line_math_errors():
     xml = (XRECHNUNG_VALID.replace('<cbc:LineExtensionAmount currencyID="EUR">149.70', '<cbc:LineExtensionAmount currencyID="EUR">149.00')
            .replace("<cbc:TaxAmount currencyID=\"EUR\">265.94</cbc:TaxAmount>\n    <cac:TaxSubtotal>", "<cbc:TaxAmount currencyID=\"EUR\">266.00</cbc:TaxAmount>\n    <cac:TaxSubtotal>"))
     _, r = validate_document(xml)
-    assert {"CALC-LINE-01", "BR-CO-10", "BR-CO-14"} <= set(ids(r))
+    assert {"BR-CO-10", "BR-CO-14"} <= set(ids(r)) and "CALC-LINE-01" in ids(r, "warnings")
 
 
 def test_br_s_09_category_amount():

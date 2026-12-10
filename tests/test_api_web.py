@@ -320,3 +320,15 @@ def test_repo_has_no_stale_domains():
     for p in files:
         text = p.read_text("utf-8", errors="ignore")
         assert "deckme.io" not in text and "einvoice.example.com" not in text, p
+
+
+@pytest.mark.parametrize("path", ["/", "/rules"])
+def test_public_beta_banner_renders(client, path):
+    html = client.get(path).text
+    banner = re.search(r'<aside class="beta-banner" role="status" aria-label="Public Beta notice">(.*?)</aside>', html, re.S)
+    assert banner, "Public Beta banner missing"
+    text = " ".join(re.sub(r"<[^>]+>", " ", banner.group(1)).split())
+    assert text.startswith("Public Beta")
+    assert "Structural pre-check only while official XSD &amp; Schematron validation is in progress." in text
+    assert "Verify e-invoices independently before regulatory submission." in text
+    assert "beta-tag" in banner.group(1)

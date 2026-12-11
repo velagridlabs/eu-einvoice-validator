@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+{% block title %}Stripe &amp; WooCommerce webhooks to XRechnung / Factur-X — EuroInvoice Shield{% endblock %}
+{% block description %}Signed Stripe invoice.finalized and WooCommerce order webhooks become EN 16931 XML (XRechnung 3.0 UBL or Factur-X CII), validated with the official XSD + Schematron, with a stored compliance receipt.{% endblock %}
+{% block body_class %}page-webhooks{% endblock %}
+{% block content %}
+<section class="rule-hero">
+  <div class="container">
+    <nav class="crumbs mono" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><span>Integrations</span><span>/</span><span aria-current="page">Webhooks</span></nav>
+    <h1 class="rule-title">Stripe &amp; WooCommerce <span class="nowrap">→ EN 16931 XML</span></h1>
+    <p class="lede">Signed webhooks in, XRechnung or Factur-X out, checked against the official artefacts before you send.</p>
+  </div>
+</section>
+
+<section class="section rule-body">
+  <div class="container rule-grid">
+    <div class="rule-main">
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h6"/></svg>What happens on each delivery</h2>
+        <ol class="steps wh-steps">
+          <li><span class="step-n mono">1</span><span>The HMAC-SHA256 signature is verified over the raw body before anything is parsed. Stripe deliveries older than 5 minutes are refused.</span></li>
+          <li><span class="step-n mono">2</span><span>The invoice or paid order is mapped to EN 16931 business terms: one line per item, shipping and fee, VAT grouped by category and rate.</span></li>
+          <li><span class="step-n mono">3</span><span>XRechnung 3.0 UBL, EN 16931 UBL or Factur-X CII is generated and validated with the bundled official XSD + Schematron.</span></li>
+          <li><span class="step-n mono">4</span><span>The receipt and the XML are stored ({{ status.retention.days }} days, at most {{ status.retention.max_receipts }} receipts). Retries of the same invoice return the original receipt.</span></li>
+        </ol>
+      </article>
+
+      <article class="rule-block card" id="dry-run">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7z"/></svg>Dry run with a test payload</h2>
+        <p>Paste a Stripe event or a WooCommerce order. No signature is checked and nothing is stored; a synthetic demo seller fills in the seller data.</p>
+        <form class="wh-form" method="post" action="/integrations/webhooks#dry-run">
+          <div class="wh-controls">
+            <div class="wh-sources" role="group" aria-label="Load a sample payload">
+              {% for key, s in samples.items() %}
+              <a class="chip{% if key == source %} is-active{% endif %}" href="/integrations/webhooks?source={{ key }}&amp;format={{ fmt }}#dry-run"{% if key == source %} aria-current="true"{% endif %}>{{ s.label }}</a>
+              {% endfor %}
+            </div>
+            <div class="field wh-format">
+              <label for="wh-format">Output</label>
+              <select id="wh-format" name="format">
+                {% for key, label in formats.items() %}<option value="{{ key }}"{% if key == fmt %} selected{% endif %}>{{ label }}</option>{% endfor %}
+              </select>
+            </div>
+          </div>
+          <input type="hidden" name="source" value="{{ source }}">
+          <div class="field">
+            <label for="wh-payload">{{ samples[source].label }} payload (JSON)</label>
+            <textarea id="wh-payload" class="wh-payload mono" name="payload" rows="14" spellcheck="false" autocomplete="off">{{ payload_text }}</textarea>
+          </div>
+          <button class="btn btn-primary" type="submit">Run dry run</button>
+        </form>
+
+        {% if error %}
+        <p class="form-flash err wh-result" role="alert">{{ error }}</p>
+        {% endif %}
+        {% if receipt %}
+        <div class="wh-result" role="status">
+          <div class="wh-verdict">
+            {% set st = receipt.status %}
+            <span class="status-pill {{ 'is-pass' if st == 'valid' else 'is-fail' }} mono">{{ st | replace('_', ' ') | upper }}</span>
+            <span class="profile-pill mono">{{ receipt.output.label }}</span>
+            {% if receipt.validation %}<span class="mono wh-score">Score {{ receipt.validation.score }}/100</span>{% endif %}
+          </div>
+          {% if receipt.mapping_error %}
+          <p class="form-flash err">Mapping failed at <span class="mono">{{ receipt.mapping_error.field }}</span>: {{ receipt.mapping_error.message }}</p>
+          {% endif %}
+          {% if receipt.invoice %}
+          <dl class="wh-facts">
+            <div><dt>Invoice</dt><dd class="mono">{{ receipt.invoice.number }}</dd></div>
+            <div><dt>Issued</dt><dd class="mono">{{ receipt.invoice.issue_date }}</dd></div>
+            <div><dt>Net</dt><dd class="mono">{{ receipt.invoice.net_total }} {{ receipt.invoice.currency }}</dd></div>
+            <div><dt>VAT</dt><dd class="mono">{{ receipt.invoice.tax_total }} {{ receipt.invoice.currency }}</dd></div>
+            <div><dt>Total</dt><dd class="mono">{{ receipt.invoice.grand_total }} {{ receipt.invoice.currency }}</dd></div>
+            <div><dt>Due</dt><dd class="mono">{{ receipt.invoice.payable }} {{ receipt.invoice.currency }}</dd></div>
+          </dl>
+          <p class="wh-scenario mono">{{ receipt.validation.official.scenario or 'no official scenario' }} · {{ receipt.validation.official.status }}{% if receipt.reconciliation %} · source total {{ 'matches' if receipt.reconciliation.matches else 'differs' }}{% endif %}</p>
+          {% endif %}
+          {% if receipt.validation and (receipt.validation.errors or receipt.validation.warnings) %}
+          <ul class="diag-list wh-diags">
+            {% for i in receipt.validation.errors %}<li class="diag diag-error"><span class="diag-id mono">{{ i.rule_id }}</span><span class="diag-msg">{{ i.message }}{% if i.xpath %} <span class="mono wh-xpath">{{ i.xpath }}{% if i.line %} · line {{ i.line }}{% endif %}</span>{% endif %}</span></li>{% endfor %}
+            {% for i in receipt.validation.warnings %}<li class="diag diag-warning"><span class="diag-id mono">{{ i.rule_id }}</span><span class="diag-msg">{{ i.message }}</span></li>{% endfor %}
+          </ul>
+          {% endif %}
+          {% if receipt.mapping_notes %}
+          <ul class="wh-notes">{% for n in receipt.mapping_notes %}<li>{{ n }}</li>{% endfor %}</ul>
+          {% endif %}
+          <details class="catalog wh-details">
+            <summary>Receipt JSON<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg></summary>
+            <pre class="wh-code mono">{{ receipt_pretty }}</pre>
+          </details>
+          {% if receipt.xml %}
+          <details class="catalog wh-details">
+            <summary>Generated XML ({{ receipt.output.bytes }} bytes)<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg></summary>
+            <pre class="wh-code mono">{{ receipt.xml }}</pre>
+          </details>
+          {% endif %}
+        </div>
+        {% endif %}
+      </article>
+
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5z"/></svg>Signatures</h2>
+        <p><strong>Stripe</strong> sends <span class="mono">Stripe-Signature: t=&lt;unix&gt;,v1=&lt;hex&gt;</span>: HMAC-SHA256 of <span class="mono">&lt;t&gt;.&lt;raw body&gt;</span> with the endpoint secret. Every <span class="mono">v1</span> entry is compared in constant time, so a secret roll is handled.</p>
+        <p><strong>WooCommerce</strong> sends <span class="mono">X-WC-Webhook-Signature</span>: base64 HMAC-SHA256 of the raw body. It carries no timestamp, so a replay resolves to the receipt already stored for that order.</p>
+        <pre class="wh-code mono">BODY='{"id":4711,"status":"processing", …}'
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WOOCOMMERCE_WEBHOOK_SECRET" -binary | base64)
+curl -X POST {{ base_url }}/api/v1/webhooks/woocommerce?format=facturx-cii \
+  -H 'Content-Type: application/json' -H 'X-WC-Webhook-Topic: order.updated' \
+  -H "X-WC-Webhook-Signature: $SIG" --data-binary "$BODY"</pre>
+      </article>
+
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4zM8 10h8M8 14h5"/></svg>Self-hosted setup</h2>
+        <p>The bridge stays off until its secret is set. Seller data (BG-4) comes from the environment, never from the payload.</p>
+        <div class="table-wrap">
+          <table class="catalog-table wh-env">
+            <tbody>
+              <tr><td class="mono">STRIPE_WEBHOOK_SECRET</td><td>Endpoint signing secret (<span class="mono">whsec_…</span>). Subscribe the endpoint to <span class="mono">invoice.finalized</span>.</td></tr>
+              <tr><td class="mono">WOOCOMMERCE_WEBHOOK_SECRET</td><td>Webhook secret for topics <span class="mono">order.created</span> / <span class="mono">order.updated</span>; orders are invoiced once they are processing or completed.</td></tr>
+              <tr><td class="mono">BRIDGE_SELLER_*</td><td>NAME, COUNTRY, STREET, CITY, POSTCODE, VAT_ID, LEGAL_ID, EMAIL, PHONE, CONTACT, IBAN, BIC.</td></tr>
+              <tr><td class="mono">BRIDGE_DEFAULT_FORMAT</td><td><span class="mono">xrechnung-ubl</span> (default), <span class="mono">en16931-ubl</span> or <span class="mono">facturx-cii</span>; override per endpoint with <span class="mono">?format=</span>.</td></tr>
+              <tr><td class="mono">BRIDGE_OWNER_KEY_PREFIX</td><td>Restrict artifact and receipt downloads to one Pro API key.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="wh-buyer-ref">Put the buyer reference / Leitweg-ID (BT-10) in Stripe invoice metadata or WooCommerce order meta as <span class="mono">leitweg_id</span> or <span class="mono">buyer_reference</span>.</p>
+      </article>
+    </div>
+
+    <aside class="rule-side">
+      <div class="related card wh-status">
+        <h3>This server</h3>
+        <dl class="wh-status-list">
+          <div><dt>Stripe</dt><dd class="mono">{{ status.stripe | replace('_', ' ') }}</dd></div>
+          <div><dt>WooCommerce</dt><dd class="mono">{{ status.woocommerce | replace('_', ' ') }}</dd></div>
+          <div><dt>Engine</dt><dd class="mono">{{ engine.status }}</dd></div>
+          <div><dt>Bundle</dt><dd class="mono">{{ engine.bundle_version }}</dd></div>
+          <div><dt>EN 16931</dt><dd class="mono">{{ engine.profiles.en16931 | replace('CEN EN 16931 validation artefacts ', '') }}</dd></div>
+          <div><dt>XRechnung</dt><dd class="mono">{{ (engine.profiles.xrechnung or '').split(' (')[0] | replace('XRechnung ', '') }}</dd></div>
+        </dl>
+      </div>
+      <div class="related card">
+        <h3>Endpoints</h3>
+        <ul class="wh-endpoints mono">
+          <li><span class="verb verb-post">POST</span>/api/v1/webhooks/stripe</li>
+          <li><span class="verb verb-post">POST</span>/api/v1/webhooks/woocommerce</li>
+          <li><span class="verb verb-post">POST</span>/api/v1/webhooks/dry-run</li>
+          <li><span class="verb">GET</span>/api/v1/webhooks/receipts/{id}</li>
+          <li><span class="verb">GET</span>/api/v1/webhooks/artifacts/{id}</li>
+        </ul>
+        <p class="wh-side-note">Receipts and artifacts require a Pro <span class="mono">X-API-Key</span>.</p>
+      </div>
+      <a class="api-link mono" href="/docs">OpenAPI reference →</a>
+    </aside>
+  </div>
+</section>
+{% endblock %}

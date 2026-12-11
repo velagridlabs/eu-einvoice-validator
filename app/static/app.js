@@ -131,6 +131,13 @@
         " from " + fmtBytes(pdfMeta.pdf_bytes) + " PDF";
       panel.appendChild(src);
     }
+    var ov = result.official_validation;
+    if (ov && ov.scenario) {
+      var off = document.createElement("p");
+      off.className = "official-src mono";
+      off.textContent = ov.scenario + " · " + ov.status + (ov.bundle_version ? " · bundle " + ov.bundle_version : "");
+      panel.appendChild(off);
+    }
     var issues = (result.errors || []).concat(result.warnings || []);
     var list = document.createElement("ul");
     if (issues.length) {
@@ -145,6 +152,12 @@
         var msg = document.createElement("span");
         msg.className = "diag-msg";
         msg.textContent = issue.message;
+        if (issue.xpath) {
+          var loc = document.createElement("span");
+          loc.className = "diag-loc mono";
+          loc.textContent = issue.xpath + (issue.line ? " · line " + issue.line : "");
+          msg.appendChild(loc);
+        }
         li.appendChild(a);
         li.appendChild(msg);
         list.appendChild(li);

@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}{{ detail.id }} — official Schematron rule — EuroInvoice Shield{% endblock %}
+{% block description %}{{ detail.id }}: {{ detail.definitions[0].text[:150] }}{% endblock %}
+{% block robots %}<meta name="robots" content="noindex, follow">{% endblock %}
+{% block body_class %}page-rule{% endblock %}
+{% block content %}
+<section class="rule-hero">
+  <div class="container">
+    <nav class="crumbs mono" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/rules">Rules</a><span>/</span><span>Official</span><span>/</span><span aria-current="page">{{ detail.id }}</span></nav>
+    <div class="rule-head">
+      <div>
+        <p class="rule-id mono">{{ detail.id }}</p>
+        <h1 class="rule-title">Official Schematron rule {{ detail.id }}</h1>
+      </div>
+      <dl class="rule-facts">
+        <div><dt>Defined in</dt><dd>{{ detail.definitions | length }} artefact{{ 's' if detail.definitions | length != 1 }}</dd></div>
+        <div><dt>Business terms</dt><dd class="mono">{{ detail.bt | join(', ') if detail.bt else '—' }}</dd></div>
+        <div><dt>Bundle</dt><dd class="mono">{{ detail.bundle_version }}</dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="section rule-body">
+  <div class="container rule-grid">
+    <div class="rule-main">
+      {% for d in detail.definitions %}
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2.5 20h19z M12 10v4.5 M12 17.2v.3"/></svg>{{ d.artefact }}</h2>
+        <p>{{ d.text }}</p>
+        <p class="wh-scenario mono">{{ d.version }} · flag {{ d.flag }} · {{ d.location }}</p>
+      </article>
+      {% endfor %}
+      <article class="rule-block card">
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4.5 12.5 5 5 10-11"/></svg>How it is reported</h2>
+        <p>The text above is the assertion as published in the official artefact. Flags <span class="mono">fatal</span> and <span class="mono">error</span> are reported as errors and <span class="mono">warning</span> as a warning, unless the KoSIT scenario overrides the level (for example BR-CL-23 in XRechnung).</p>
+      </article>
+    </div>
+    <aside class="rule-side">
+      <div class="cta-card">
+        <p class="cta-kicker mono">{{ detail.id }}</p>
+        <h2>Check your invoice against it</h2>
+        <p>Every finding comes with its XPath and line number.</p>
+        <a class="btn btn-light btn-block" href="/#validator">Open the validator</a>
+      </div>
+      {% if velagrid_rule %}
+      <div class="related card">
+        <h3>VelaGrid explanation</h3>
+        <ul><li><a href="/rules/{{ velagrid_rule.id }}"><span class="mono">{{ velagrid_rule.id }}</span><span>{{ velagrid_rule.title }}</span></a></li></ul>
+      </div>
+      {% endif %}
+      <a class="api-link mono" href="/api/v1/rules/official/{{ detail.id }}">GET /api/v1/rules/official/{{ detail.id }}</a>
+    </aside>
+  </div>
+</section>
+{% endblock %}

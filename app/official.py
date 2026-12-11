@@ -337,6 +337,7 @@ class OfficialEngine:
         self._scenarios: list[Scenario] = []
         self._catalogue: dict[str, dict[str, str]] = {}
         self._artefact_ids: dict[str, frozenset[str]] = {}
+        self._rule_sources: dict[str, list[dict[str, str]]] = {}
         self.load_ms = 0.0
 
     # ---------------------------------------------------------------- loading
@@ -357,6 +358,7 @@ class OfficialEngine:
                     self._artefact_ids[art.location] = frozenset(rules)
                     for rid, meta in rules.items():
                         self._catalogue.setdefault(rid, meta)
+                        self._rule_sources.setdefault(rid, []).append(meta)
                 for loc in self._all_xsd_locations():
                     self._schema(loc)
             except Exception as exc:  # pragma: no cover - exercised only when the bundle or saxonche is broken
@@ -414,6 +416,20 @@ class OfficialEngine:
 
     def rule_ids(self) -> frozenset[str]:
         return frozenset(self.catalogue())
+
+    def rule_detail(self, rule_id: str) -> dict[str, Any] | None:
+        """Every bundled Schematron artefact that defines `rule_id`, with its assertion text and flag."""
+        self.load()
+        sources = self._rule_sources.get(rule_id)
+        if not sources:
+            return None
+        return {
+            "id": rule_id,
+            "bt": sorted(set(BT_RE.findall(" ".join(s["text"] for s in sources))), key=lambda t: (t[:2], int(t[3:]))),
+            "definitions": [{"artefact": s["artefact_name"], "location": s["artefact"], "version": s["version"],
+                             "flag": s["flag"], "text": s["text"]} for s in sources],
+            "bundle_version": bundle_version(),
+        }
 
     # ---------------------------------------------------------------- scenario selection
     def _match_kosit(self, xml_text: str) -> Scenario | None:
@@ -587,6 +603,12 @@ def verify_bundle() -> list[str]:
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != meta["sha256"]:
             bad.append(rel)
     return bad
+
+
+@lru_cache(maxsize=1)
+def bundle_intact() -> bool:
+    """verify_bundle() once per process: the bundle is read-only inside the image, so health checks stay cheap."""
+    return not verify_bundle()
 
 
 _ENGINE = OfficialEngine()

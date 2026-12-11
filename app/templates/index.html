@@ -2,12 +2,14 @@
 {% set pass_pref = ["BR-CO-10", "BR-CO-15", "BR-S-09", "BR-CO-14", "BR-CO-16", "IBAN-MOD97", "VAT-FMT-01", "BR-DE-15", "XR-LEITWEG-01", "BIC-FMT-01"] %}
 {% macro diag_list(result) %}
   {% set issues = result.errors + result.warnings %}
+  {% set ov = result.official_validation %}
+  {% if ov and ov.scenario %}<p class="official-src mono">{{ ov.scenario }} · {{ ov.status }}{% if ov.bundle_version %} · bundle {{ ov.bundle_version }}{% endif %}</p>{% endif %}
   {% if issues %}
   <ul class="diag-list">
     {% for issue in issues %}
     <li class="diag diag-{{ issue.severity }}">
       <a class="diag-id mono" href="{{ issue.url }}">{{ issue.rule_id }}</a>
-      <span class="diag-msg">{{ issue.message }}</span>
+      <span class="diag-msg">{{ issue.message }}{% if issue.xpath %}<span class="diag-loc mono">{{ issue.xpath }}{% if issue.line %} · line {{ issue.line }}{% endif %}</span>{% endif %}</span>
     </li>
     {% endfor %}
   </ul>
@@ -193,6 +195,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
         <li><span class="verb verb-post">POST</span>/api/v1/validate</li>
         <li><span class="verb verb-post">POST</span>/api/v1/validate-pdf</li>
         <li><span class="verb verb-post">POST</span>/api/v1/validate/batch</li>
+        <li><span class="verb verb-post">POST</span><a class="endpoint-link" href="/integrations/webhooks">/api/v1/webhooks/{stripe,woocommerce}</a></li>
       </ul>
     </div>
     <div class="playground" data-playground>

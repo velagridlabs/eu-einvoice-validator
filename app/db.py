@@ -8,7 +8,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -79,6 +79,19 @@ class Database:
                     created_at TEXT NOT NULL,
                     last_used_at TEXT
                 );
+                -- Webhook bridge: one compliance receipt (+ generated XML) per source invoice / order.
+                CREATE TABLE IF NOT EXISTS bridge_receipts (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL UNIQUE,
+                    event_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    output_format TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    xml BLOB
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_created ON bridge_receipts (created_at);
                 """
             )
 
@@ -96,6 +109,39 @@ class Database:
     def count_leads(self) -> int:
         with self.session() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0])
+
+    # ----------------------------------------------------------------- webhook bridge receipts
+
+    def bridge_find(self, dedupe_key: str) -> sqlite3.Row | None:
+        with self.session() as conn:
+            return conn.execute("SELECT * FROM bridge_receipts WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
+
+    def bridge_get(self, receipt_id: str) -> sqlite3.Row | None:
+        with self.session() as conn:
+            return conn.execute("SELECT * FROM bridge_receipts WHERE id = ?", (receipt_id,)).fetchone()
+
+    def bridge_store(self, *, receipt_id: str, source: str, dedupe_key: str, event_id: str, status: str,
+                     output_format: str, created_at: str, receipt_json: str, xml: bytes | None,
+                     retention_days: int, retention_max: int) -> None:
+        """Insert (or replace a non-valid earlier attempt for the same dedupe key), then enforce bounded retention."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+        with self.session() as conn:
+            conn.execute("DELETE FROM bridge_receipts WHERE dedupe_key = ?", (dedupe_key,))
+            conn.execute(
+                "INSERT INTO bridge_receipts (id, source, dedupe_key, event_id, status, output_format, created_at, "
+                "receipt_json, xml) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (receipt_id, source, dedupe_key, event_id, status, output_format, created_at, receipt_json, xml),
+            )
+            conn.execute("DELETE FROM bridge_receipts WHERE created_at < ?", (cutoff.isoformat(timespec="seconds"),))
+            conn.execute(
+                "DELETE FROM bridge_receipts WHERE id NOT IN "
+                "(SELECT id FROM bridge_receipts ORDER BY created_at DESC, rowid DESC LIMIT ?)",
+                (retention_max,),
+            )
+
+    def bridge_count(self) -> int:
+        with self.session() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM bridge_receipts").fetchone()[0])
 
     def ping(self) -> bool:
         try:

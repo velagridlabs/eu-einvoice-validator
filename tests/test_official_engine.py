@@ -311,3 +311,42 @@ def test_schema_and_code_list_defects_are_rejected_by_official_artefacts(name, b
     errs = official_errors(r)
     assert errs, (name, r["errors"])
     assert all(e["line"] is None or e["line"] > 0 for e in errs)
+
+
+# --------------------------------------------------------------------------- official rule reference pages
+
+
+def test_official_rule_page_shows_every_defining_artefact(client):
+    response = client.get("/rules/official/BR-CO-15")
+    assert response.status_code == 200
+    html = response.text
+    assert "Schematron rules for EN16931 (UBL)" in html and "Schematron rules for EN16931 (CII)" in html
+    assert "CEN EN 16931 validation artefacts 1.3.16" in html
+    assert '<meta name="robots" content="noindex, follow">' in html
+    assert " style=" not in html and "<script>" not in html
+
+
+def test_official_rule_api_and_xrechnung_rule(client):
+    body = client.get("/api/v1/rules/official/BR-DE-15").json()
+    assert body["bt"] == ["BT-10"] and body["definitions"][0]["version"].startswith("XRechnung 3.0.2")
+    assert client.get("/api/v1/rules/official/NOT-A-RULE").status_code == 404
+
+
+def test_official_rule_url_of_every_reported_issue_resolves(client):
+    _status, result = validate_document(FACTURX_BROKEN)
+    for issue in result["errors"] + result["warnings"]:
+        response = client.get(issue["url"])
+        assert response.status_code == 200, issue["url"]
+
+
+def test_velagrid_only_ids_redirect_and_unknown_ids_404(client):
+    response = client.get("/rules/official/XSD-01", follow_redirects=False)
+    assert response.status_code == 301 and response.headers["location"] == "/rules/XSD-01"
+    assert client.get("/rules/official/NOPE-1").status_code == 404
+
+
+def test_official_rule_pages_stay_out_of_the_sitemap_and_webhooks_page_is_in(client):
+    sitemap = client.get("/sitemap.xml").text
+    assert "/rules/official/" not in sitemap and "/integrations/webhooks" in sitemap
+    llms = client.get("/llms.txt").text
+    assert "/api/v1/webhooks/stripe" in llms and "/integrations/webhooks" in llms

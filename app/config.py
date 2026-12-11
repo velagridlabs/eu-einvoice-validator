@@ -8,6 +8,8 @@ from functools import lru_cache
 
 DEFAULT_SALT = "euroinvoice-shield-change-me"
 PRODUCTION_BASE_URL = "https://einvoice.velagridlabs.com"
+SELLER_FIELDS = ("name", "country", "street", "city", "postcode", "vat_id", "legal_id", "email", "phone", "contact",
+                 "iban", "bic")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -49,6 +51,20 @@ class Settings:
     cors_allowed_origins: tuple[str, ...] = ()
     # Host header allow-list (TrustedHostMiddleware). Empty → host checking disabled.
     allowed_hosts: tuple[str, ...] = ()
+    # Webhook bridge (Stripe / WooCommerce → EN 16931 XML). An endpoint answers 503 until its secret is set.
+    stripe_webhook_secret: str = field(default="", repr=False)
+    woocommerce_webhook_secret: str = field(default="", repr=False)
+    stripe_signature_tolerance_s: int = 300
+    bridge_default_format: str = "xrechnung-ubl"
+    bridge_retention_days: int = 30
+    bridge_retention_max: int = 1000
+    # Only this Pro key (by its 12-char prefix) may download artifacts; empty → any active Pro key.
+    bridge_owner_key_prefix: str = ""
+    rate_limit_webhook_rpm: int = 300
+    # Seller (BG-4) data for generated invoices: BRIDGE_SELLER_NAME, _COUNTRY, _STREET, _CITY, _POSTCODE, _VAT_ID,
+    # _LEGAL_ID, _EMAIL, _PHONE, _CONTACT, _IBAN, _BIC. Never committed; set in the deployment environment.
+    bridge_seller: tuple[tuple[str, str], ...] = ()
+    bridge_zero_vat_category: str = "E"
 
     @property
     def cors_origins(self) -> list[str]:
@@ -71,6 +87,19 @@ class Settings:
             log_level=(os.getenv("LOG_LEVEL") or "INFO").strip().upper() or "INFO",
             cors_allowed_origins=_env_list("CORS_ALLOWED_ORIGINS"),
             allowed_hosts=tuple(h.lower() for h in _env_list("ALLOWED_HOSTS")),
+            stripe_webhook_secret=(os.getenv("STRIPE_WEBHOOK_SECRET") or "").strip(),
+            woocommerce_webhook_secret=(os.getenv("WOOCOMMERCE_WEBHOOK_SECRET") or "").strip(),
+            stripe_signature_tolerance_s=max(30, min(_env_int("STRIPE_SIGNATURE_TOLERANCE_S", 300), 3600)),
+            bridge_default_format=(os.getenv("BRIDGE_DEFAULT_FORMAT") or "").strip() or cls.bridge_default_format,
+            bridge_retention_days=max(1, min(_env_int("BRIDGE_RETENTION_DAYS", 30), 365)),
+            bridge_retention_max=max(10, min(_env_int("BRIDGE_RETENTION_MAX", 1000), 100_000)),
+            bridge_owner_key_prefix=(os.getenv("BRIDGE_OWNER_KEY_PREFIX") or "").strip(),
+            rate_limit_webhook_rpm=_env_int("RATE_LIMIT_WEBHOOK_RPM", 300),
+            bridge_seller=tuple(
+                (name, value) for name in SELLER_FIELDS
+                if (value := (os.getenv(f"BRIDGE_SELLER_{name.upper()}") or "").strip())
+            ),
+            bridge_zero_vat_category=((os.getenv("BRIDGE_ZERO_VAT_CATEGORY") or "").strip().upper() or "E"),
         )
 
 

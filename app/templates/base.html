@@ -6,6 +6,7 @@
   <title>{% block title %}EuroInvoice Shield — EU e-invoice validator{% endblock %}</title>
   <meta name="description" content="{% block description %}Public Beta validator for XRechnung, ZUGFeRD, Factur-X, KSeF FA(2)/FA(3), Facturae and Veri*factu e-invoices: official EN 16931 XSD + Schematron run offline, exact Decimal VAT math, XXE-safe parsing.{% endblock %}">
   {% if canonical_url %}<link rel="canonical" href="{{ canonical_url }}">{% endif %}
+  {% block robots %}{% endblock %}
   <meta name="theme-color" content="#2563EB">
   <meta property="og:title" content="{{ self.title() }}">
   <meta property="og:description" content="{{ self.description() }}">
@@ -58,6 +59,7 @@
       <nav class="footer-nav" aria-label="Footer">
         <a href="/rules">Rule reference</a>
         <a href="/mandates">Mandates</a>
+        <a href="/integrations/webhooks">Webhooks</a>
         <a href="/docs">API docs</a>
         <a href="/llms.txt">llms.txt</a>
       </nav>

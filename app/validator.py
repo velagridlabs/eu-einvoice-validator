@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date
@@ -1133,12 +1135,23 @@ def _ubl_profile(inv: dict[str, Any]) -> tuple[str, str]:
     return "en16931-ubl", f"EN 16931 (UBL 2.1 {kind})"
 
 
+# The official engine serialises Saxon / libxml2 schema runs anyway, so letting more documents than this be parsed at
+# once only holds extra 5 MiB trees in memory while they queue. Bounding it keeps peak RSS predictable in 512 MiB.
+VALIDATION_SLOTS = threading.BoundedSemaphore(max(1, min(int(os.getenv("VALIDATION_CONCURRENCY") or 2), 16)))
+
+
 def validate_document(data: bytes | str, profile: str = "auto", *,
                       hybrid_pdf_issues: list[tuple[str, str]] | None = None) -> tuple[int, dict[str, Any]]:
     """Validate an XML payload. Returns (http_status, result). Never raises for bad input.
 
     `hybrid_pdf_issues` is set (possibly empty) when the XML came out of a Factur-X / ZUGFeRD PDF: packaging defects
     found by the extractor are reported, and a non-CII payload is flagged (hybrids must embed UN/CEFACT CII)."""
+    with VALIDATION_SLOTS:
+        return _validate_document(data, profile, hybrid_pdf_issues)
+
+
+def _validate_document(data: bytes | str, profile: str,
+                       hybrid_pdf_issues: list[tuple[str, str]] | None) -> tuple[int, dict[str, Any]]:
     started = time.perf_counter()
     profile = (profile or "auto").strip().lower()
     try:

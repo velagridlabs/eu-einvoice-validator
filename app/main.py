@@ -7,9 +7,10 @@ import ipaddress
 import json
 import logging
 import posixpath
+import re
 import time
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -28,7 +29,8 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import __version__, official
+from app import __version__, bridge, official
+from app.bridge_samples import SAMPLES as BRIDGE_SAMPLES, sample_json
 from app.api_keys import bootstrap_key, verify_key
 from app.config import DEFAULT_SALT, Settings, get_settings
 from app.db import Database, TokenBucketRateLimiter, hash_ip
@@ -61,6 +63,10 @@ BATCH_FREE_MAX = 3
 BATCH_PRO_MAX = 25
 PDF_PATHS = ("/api/v1/validate-pdf", "/validate")
 BATCH_PATH = "/api/v1/validate/batch"
+# Webhook deliveries are JSON documents, far below the XML cap; 2 MB leaves room for a 500-line Stripe invoice.
+MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
+WEBHOOK_PATHS = ("/api/v1/webhooks/stripe", "/api/v1/webhooks/woocommerce", "/api/v1/webhooks/dry-run",
+                 "/integrations/webhooks")
 
 STRICT_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
@@ -90,7 +96,7 @@ def engine_health() -> dict[str, Any]:
         "status": "ok" if ok else "unavailable",
         "error": None if ok else engine.error,
         "bundle_version": official.bundle_version(),
-        "bundle_intact": not official.verify_bundle(),
+        "bundle_intact": official.bundle_intact(),
         "profiles": manifest.get("profiles", {}),
         "versions": official.engine_versions(),
         "official_rules": len(engine.rule_ids()) if ok else 0,
@@ -132,6 +138,8 @@ def build_templates() -> Jinja2Templates:
 
 
 def structured_size_error(path: str = "") -> dict[str, Any]:
+    if path in WEBHOOK_PATHS:
+        return {"detail": f"Webhook body exceeds {MAX_WEBHOOK_BODY_BYTES:,} bytes (2 MB).", "status": "FAIL", "valid": False}
     if path == BATCH_PATH:
         message = f"Batch request body exceeds {MAX_BATCH_BODY_BYTES:,} bytes (5 MB). Split it into smaller batches."
         return {"valid": False, "status": "FAIL", "summary": message, "detail": message, "errors": [], "results": []}
@@ -282,6 +290,10 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # Compile the official XSD + Schematron bundle before the first request (~1 s, once per process).
+        engine = official.get_engine()
+        if not await run_in_threadpool(engine.load):
+            log.error("Official validation engine unavailable: %s", engine.error)
         yield
         if db is None:
             database.close()
@@ -293,8 +305,9 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "KSeF FA(2)/FA(3), Facturae and Veri*factu. The official XSD and Schematron artefacts (CEN EN 16931 1.3.16, "
             "XRechnung 3.0.2, KSeF, Facturae and AEAT schemas) run offline from a pinned bundle; every issue names its "
             "rule ID, artefact version, XPath and line. While the engine is in field QA a PASS is not a certified "
-            "compliance verdict: verify independently before regulatory submission. Also: Stripe and WooCommerce "
-            "webhooks that turn finalized invoices / orders into validated EN 16931 XML."
+            "compliance verdict: verify independently before regulatory submission. Signed Stripe (invoice.finalized) "
+            "and WooCommerce (order) webhooks generate XRechnung 3.0 UBL or Factur-X CII, validate it with the same "
+            "engine and store a receipt plus the XML (auth-gated download)."
         ),
         version=__version__,
         docs_url="/docs",
@@ -311,7 +324,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     app.add_middleware(
         BodySizeLimitMiddleware,
         max_bytes=MAX_REQUEST_BODY_BYTES,
-        path_limits={**{p: MAX_PDF_REQUEST_BYTES for p in PDF_PATHS}, BATCH_PATH: MAX_BATCH_BODY_BYTES},
+        path_limits={**{p: MAX_PDF_REQUEST_BYTES for p in PDF_PATHS}, BATCH_PATH: MAX_BATCH_BODY_BYTES,
+                     **{p: MAX_WEBHOOK_BODY_BYTES for p in WEBHOOK_PATHS}},
     )
     app.add_middleware(
         CORSMiddleware,
@@ -421,6 +435,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "batch": {"free_max_invoices": BATCH_FREE_MAX, "pro_max_invoices": BATCH_PRO_MAX, "max_body_bytes": MAX_BATCH_BODY_BYTES},
             "database": "ok" if database.ping() else "error",
             "validation_engine": engine_health(),
+            "webhook_bridge": bridge_status(),
         }
 
     @app.get("/api/v1/rules")
@@ -433,6 +448,13 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         if rule is None:
             raise HTTPException(404, f"Unknown rule '{rule_id}'.")
         return rule.to_dict()
+
+    @app.get("/api/v1/rules/official/{rule_id}")
+    async def api_official_rule(rule_id: str) -> dict[str, Any]:
+        detail = official.get_engine().rule_detail(rule_id[:64])
+        if detail is None:
+            raise HTTPException(404, f"No bundled official rule '{rule_id[:64]}'.")
+        return detail
 
     @app.get("/api/v1/samples")
     async def api_samples() -> dict[str, Any]:
@@ -490,7 +512,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         if isinstance(xml, bytes) and looks_like_pdf(xml[:1024]):  # a Factur-X / ZUGFeRD PDF sent to the XML endpoint
             status_code, result = await validate_pdf_bytes(xml, profile)
         else:
-            status_code, result = validate_document(xml, profile[:32])
+            status_code, result = await run_in_threadpool(validate_document, xml, profile[:32])
         return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
 
     async def validate_pdf_bytes(data: bytes, profile: str) -> tuple[int, dict[str, Any]]:
@@ -500,8 +522,9 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             result = rejected_result(DocumentRejected(exc.status_code, exc.rule_id, exc.message))
             result["pdf_extraction"] = empty_pdf_meta(len(data))
             return exc.status_code, result
-        status_code, result = validate_document(extraction.xml, (profile or "auto")[:32],
-                                                hybrid_pdf_issues=extraction.conformance_issues())
+        status_code, result = await run_in_threadpool(
+            lambda: validate_document(extraction.xml, (profile or "auto")[:32],
+                                      hybrid_pdf_issues=extraction.conformance_issues()))
         result["pdf_extraction"] = extraction.metadata()
         return status_code, result
 
@@ -602,6 +625,223 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             return RedirectResponse("/?lead=ok#pro", status_code=303)
         return JSONResponse({"ok": True, "message": "Thanks — we reply within one business day."}, status_code=201)
 
+    # ----------------------------------------------------------------- webhook bridge
+
+    seller_cfg = dict(cfg.bridge_seller)
+
+    def bridge_format(request: Request) -> str | None:
+        fmt = (request.query_params.get("format") or cfg.bridge_default_format).strip().lower()
+        return fmt if fmt in bridge.FORMATS else None
+
+    def bridge_status() -> dict[str, Any]:
+        return {
+            "stripe": "configured" if cfg.stripe_webhook_secret else "not_configured",
+            "woocommerce": "configured" if cfg.woocommerce_webhook_secret else "not_configured",
+            "seller_configured": bool(seller_cfg.get("name") and seller_cfg.get("country")),
+            "default_format": cfg.bridge_default_format,
+            "formats": {k: v[2] for k, v in bridge.FORMATS.items()},
+            "retention": {"days": cfg.bridge_retention_days, "max_receipts": cfg.bridge_retention_max},
+        }
+
+    def stored_receipt(row: Any, *, duplicate: bool) -> dict[str, Any]:
+        receipt = json.loads(row["receipt_json"])
+        receipt["duplicate"] = duplicate
+        return receipt
+
+    async def deliver(request: Request, source: str, payload: dict[str, Any], event_type: str, event_id: str) -> Response:
+        fmt = bridge_format(request)
+        if fmt is None:
+            return api_error(422, f"Unknown format. Use one of: {', '.join(bridge.FORMATS)}.")
+        key = bridge.dedupe_key(source, payload)
+        existing = await run_in_threadpool(database.bridge_find, key)
+        if existing is not None and existing["status"] == "valid":
+            # Retries, replays and later updates of the same invoice / order return the original receipt unchanged.
+            return JSONResponse(stored_receipt(existing, duplicate=True), headers={"Cache-Control": "no-store"})
+        receipt_id = bridge.new_receipt_id()
+        received = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        receipt, xml = await run_in_threadpool(
+            bridge.convert, source, payload, fmt=fmt, seller_cfg=seller_cfg, zero_category=cfg.bridge_zero_vat_category,
+            verdict_scope=VERDICT_SCOPE, event_type=event_type, event_id=event_id, received_at=received,
+            receipt_id=receipt_id,
+        )
+        expires = (datetime.fromisoformat(received) + timedelta(days=cfg.bridge_retention_days)).isoformat(timespec="seconds")
+        receipt["receipt_url"] = f"{cfg.public_base_url}/api/v1/webhooks/receipts/{receipt_id}"
+        if xml is not None:
+            receipt["artifact"] = {"id": receipt_id, "media_type": "application/xml", "expires_at": expires,
+                                   "download_url": f"{cfg.public_base_url}/api/v1/webhooks/artifacts/{receipt_id}",
+                                   "auth": "X-API-Key (Pro)"}
+        await run_in_threadpool(
+            lambda: database.bridge_store(
+                receipt_id=receipt_id, source=source, dedupe_key=key, event_id=event_id, status=receipt["status"],
+                output_format=fmt, created_at=received, receipt_json=bridge.receipt_json(receipt), xml=xml,
+                retention_days=cfg.bridge_retention_days, retention_max=cfg.bridge_retention_max,
+            )
+        )
+        log.info("bridge %s %s → %s (%s)", source, event_id or "-", receipt["status"], receipt_id)
+        return JSONResponse(receipt, status_code=200, headers={"Cache-Control": "no-store"})
+
+    def parse_json_object(body: bytes) -> dict[str, Any] | None:
+        try:
+            data = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @app.post("/api/v1/webhooks/stripe")
+    async def webhook_stripe(request: Request) -> Response:
+        """Stripe `invoice.finalized` → EN 16931 XML + compliance receipt. Requires a valid `Stripe-Signature`."""
+        enforce_rate_limit(request, "webhook", cfg.rate_limit_webhook_rpm)
+        if not cfg.stripe_webhook_secret:
+            return api_error(503, "The Stripe bridge is not configured on this server (STRIPE_WEBHOOK_SECRET).")
+        body = await request.body()
+        try:
+            bridge.verify_stripe(cfg.stripe_webhook_secret, request.headers.get("stripe-signature"), body,
+                                 tolerance_s=cfg.stripe_signature_tolerance_s)
+        except bridge.SignatureError as exc:
+            return api_error(400, str(exc))
+        event = parse_json_object(body)
+        if event is None or event.get("object") != "event":
+            return api_error(400, "Body is not a Stripe event object.")
+        event_type = str(event.get("type") or "")
+        if event_type != bridge.STRIPE_EVENT:
+            return JSONResponse({"received": True, "ignored": True,
+                                 "reason": f"Event type '{event_type[:80]}' is not handled; subscribe to {bridge.STRIPE_EVENT}."})
+        return await deliver(request, "stripe", event, event_type, str(event.get("id") or "")[:80])
+
+    @app.post("/api/v1/webhooks/woocommerce")
+    async def webhook_woocommerce(request: Request) -> Response:
+        """WooCommerce order webhook → EN 16931 XML + receipt for paid orders. Requires `X-WC-Webhook-Signature`."""
+        enforce_rate_limit(request, "webhook", cfg.rate_limit_webhook_rpm)
+        if not cfg.woocommerce_webhook_secret:
+            return api_error(503, "The WooCommerce bridge is not configured on this server (WOOCOMMERCE_WEBHOOK_SECRET).")
+        body = await request.body()
+        signature = request.headers.get("x-wc-webhook-signature")
+        if signature is None and bridge.is_woocommerce_ping(body):
+            return JSONResponse({"received": True, "ping": True})
+        try:
+            bridge.verify_woocommerce(cfg.woocommerce_webhook_secret, signature, body)
+        except bridge.SignatureError as exc:
+            return api_error(400, str(exc))
+        if bridge.is_woocommerce_ping(body):
+            return JSONResponse({"received": True, "ping": True})
+        order = parse_json_object(body)
+        if order is None:
+            return api_error(400, "Body is not a JSON order object.")
+        topic = (request.headers.get("x-wc-webhook-topic") or "order.updated").strip()[:60]
+        if not topic.startswith("order."):
+            return JSONResponse({"received": True, "ignored": True, "reason": f"Topic '{topic}' is not an order topic."})
+        status = str(order.get("status") or "")
+        if status not in bridge.WOO_INVOICE_STATUSES:
+            return JSONResponse({"received": True, "ignored": True,
+                                 "reason": f"Order status '{status[:40]}' is not invoiced; waiting for processing or completed."})
+        delivery = (request.headers.get("x-wc-webhook-delivery-id") or "").strip()[:80]
+        return await deliver(request, "woocommerce", order, topic, delivery)
+
+    async def require_bridge_key(request: Request) -> JSONResponse | None:
+        raw_key = (request.headers.get("x-api-key") or "").strip()
+        record = await run_in_threadpool(verify_key, database, raw_key) if raw_key else None
+        if record is None or (cfg.bridge_owner_key_prefix and record.key_prefix != cfg.bridge_owner_key_prefix):
+            return api_error(401, "A valid Pro X-API-Key authorised for this bridge is required.",
+                             headers={"WWW-Authenticate": 'ApiKey header="X-API-Key"'})
+        return None
+
+    @app.get("/api/v1/webhooks/artifacts/{receipt_id}")
+    async def webhook_artifact(request: Request, receipt_id: str) -> Response:
+        """Download the generated EN 16931 XML for a receipt (Pro `X-API-Key`)."""
+        denied = await require_bridge_key(request)
+        if denied is not None:
+            return denied
+        row = await run_in_threadpool(database.bridge_get, receipt_id[:64])
+        if row is None or row["xml"] is None:
+            return api_error(404, "No artifact with that ID (it may have expired under the retention policy).")
+        receipt = json.loads(row["receipt_json"])
+        number = ((receipt.get("invoice") or {}).get("number") or receipt_id)
+        filename = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{number}-{row['output_format']}")[:100] + ".xml"
+        xml = bytes(row["xml"])
+        return Response(xml, media_type="application/xml", headers={
+            "Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store",
+            "X-Content-SHA256": hashlib.sha256(xml).hexdigest(), "X-Receipt-Status": row["status"],
+        })
+
+    @app.get("/api/v1/webhooks/receipts/{receipt_id}")
+    async def webhook_receipt(request: Request, receipt_id: str) -> Response:
+        """Fetch a stored compliance receipt (Pro `X-API-Key`)."""
+        denied = await require_bridge_key(request)
+        if denied is not None:
+            return denied
+        row = await run_in_threadpool(database.bridge_get, receipt_id[:64])
+        if row is None:
+            return api_error(404, "No receipt with that ID (it may have expired under the retention policy).")
+        return JSONResponse(stored_receipt(row, duplicate=False), headers={"Cache-Control": "no-store"})
+
+    async def dry_run(source: str, body: bytes, fmt: str) -> tuple[int, dict[str, Any]]:
+        payload = parse_json_object(body)
+        if payload is None:
+            return 400, {"detail": "Body is not a JSON object."}
+        event_type = str(payload.get("type") or "") if source == "stripe" else "order.updated"
+        receipt, xml = await run_in_threadpool(
+            bridge.convert, source, payload, fmt=fmt, seller_cfg=bridge.DEMO_SELLER,
+            zero_category=cfg.bridge_zero_vat_category, verdict_scope=VERDICT_SCOPE, event_type=event_type,
+            event_id=str(payload.get("id") or "")[:80], received_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            receipt_id=None,
+        )
+        receipt["dry_run"] = True
+        receipt["seller_note"] = "Dry run: signature not checked, nothing stored, seller = SYNTHETIC EXAMPLE demo seller."
+        receipt["xml"] = xml.decode("utf-8") if xml is not None else None
+        return 200, receipt
+
+    @app.post("/api/v1/webhooks/dry-run")
+    async def webhook_dry_run(request: Request) -> Response:
+        """Map a Stripe event or WooCommerce order and validate the XML — no signature, nothing stored."""
+        enforce_rate_limit(request, "validate", cfg.rate_limit_validate_rpm)
+        source = (request.query_params.get("source") or "").strip().lower()
+        if source not in bridge.SOURCES:
+            return api_error(422, "Query parameter 'source' must be 'stripe' or 'woocommerce'.")
+        fmt = bridge_format(request)
+        if fmt is None:
+            return api_error(422, f"Unknown format. Use one of: {', '.join(bridge.FORMATS)}.")
+        status_code, body = await dry_run(source, await request.body(), fmt)
+        if status_code != 200:
+            return api_error(status_code, body["detail"])
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    def render_bridge(request: Request, *, source: str, fmt: str, payload_text: str,
+                      receipt: dict[str, Any] | None = None, error: str | None = None, status_code: int = 200) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request=request, name="webhooks.html",
+            context=page_context(
+                canonical_url=f"{cfg.public_base_url}/integrations/webhooks", samples=BRIDGE_SAMPLES, source=source,
+                fmt=fmt, formats={k: v[2] for k, v in bridge.FORMATS.items()}, payload_text=payload_text,
+                receipt=receipt, error=error, receipt_pretty=json.dumps(
+                    {k: v for k, v in (receipt or {}).items() if k != "xml"}, indent=2, ensure_ascii=False) if receipt else "",
+                status=bridge_status(), engine=engine_health(),
+            ),
+            status_code=status_code,
+        )
+
+    @app.get("/integrations/webhooks", response_class=HTMLResponse)
+    async def webhooks_page(request: Request, source: str = "stripe", format: str = "") -> HTMLResponse:
+        src = source if source in BRIDGE_SAMPLES else "stripe"
+        fmt = format if format in bridge.FORMATS else cfg.bridge_default_format
+        return render_bridge(request, source=src, fmt=fmt, payload_text=sample_json(src))
+
+    @app.post("/integrations/webhooks", response_class=HTMLResponse)
+    async def webhooks_page_run(request: Request) -> HTMLResponse:
+        enforce_rate_limit(request, "validate", cfg.rate_limit_validate_rpm)
+        try:
+            form = await request.form(max_files=0, max_fields=5, max_part_size=MAX_WEBHOOK_BODY_BYTES)
+        except Exception:
+            form = {}
+        src = str(form.get("source") or "stripe")
+        src = src if src in BRIDGE_SAMPLES else "stripe"
+        fmt = str(form.get("format") or cfg.bridge_default_format)
+        fmt = fmt if fmt in bridge.FORMATS else cfg.bridge_default_format
+        text = str(form.get("payload") or "")[:MAX_WEBHOOK_BODY_BYTES]
+        status_code, result = await dry_run(src, text.encode("utf-8"), fmt)
+        if status_code != 200:
+            return render_bridge(request, source=src, fmt=fmt, payload_text=text, error=result["detail"], status_code=400)
+        return render_bridge(request, source=src, fmt=fmt, payload_text=text, receipt=result)
+
     # ----------------------------------------------------------------- HTML
 
     @app.get("/", response_class=HTMLResponse)
@@ -634,7 +874,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             result = rejected_result(DocumentRejected(payload.status_code, "XML-WF-01", body["detail"]))
             return render_home(request, active="user", user_result=result, user_status=payload.status_code)
         xml, profile = payload
-        status_code, result = validate_document(xml, profile[:32])
+        status_code, result = await run_in_threadpool(validate_document, xml, profile[:32])
         text = xml.decode("utf-8", "replace") if isinstance(xml, bytes) else xml
         return render_home(request, active="user", xml_value=text[:200_000], user_result=result, user_status=status_code)
 
@@ -643,6 +883,19 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         return templates.TemplateResponse(
             request=request, name="rules.html",
             context=page_context(grouped=rules_by_cluster(), clusters=CLUSTERS, canonical_url=f"{cfg.public_base_url}/rules"),
+        )
+
+    @app.get("/rules/official/{rule_id}", response_class=HTMLResponse)
+    async def official_rule_detail(request: Request, rule_id: str) -> Response:
+        detail = official.get_engine().rule_detail(rule_id[:64])
+        if detail is None:
+            if rule_id in RULES_BY_ID:  # XSD-01..03 and other VelaGrid-only IDs live in the main reference
+                return RedirectResponse(f"/rules/{rule_id}", status_code=301)
+            raise HTTPException(404, f"No bundled official rule '{rule_id[:64]}'.")
+        return templates.TemplateResponse(
+            request=request, name="official_rule.html",
+            context=page_context(detail=detail, canonical_url=f"{cfg.public_base_url}/rules/official/{rule_id}",
+                                 velagrid_rule=get_rule(rule_id)),
         )
 
     @app.get("/rules/{rule_id}", response_class=HTMLResponse)
@@ -695,6 +948,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     async def sitemap() -> Response:
         base = cfg.public_base_url
         urls = ([f"{base}/", f"{base}/mandates"] + [f"{base}/mandates/{m}" for m in MANDATES]
+                + [f"{base}/integrations/webhooks"]
                 + [f"{base}/rules"] + [f"{base}/rules/{r.id}" for r in RULES])
         body = "".join(f"  <url><loc>{xml_escape(u)}</loc></url>\n" for u in urls)
         xml = f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{body}</urlset>\n'
@@ -719,6 +973,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             f"- [Validator]({base}/): paste or upload an e-invoice XML or Factur-X / ZUGFeRD PDF and get a scored report with official rule IDs, XPaths and line numbers",
             f"- [Rule reference]({base}/rules): every check with its EN 16931 / national source",
             f"- [Country mandates]({base}/mandates): e-invoicing timelines, formats and rules for DE, FR, PL, ES",
+            f"- [Stripe & WooCommerce webhooks]({base}/integrations/webhooks): signed invoice / order webhooks become "
+            "XRechnung 3.0 or Factur-X XML, validated with the official artefacts; dry run with a test payload",
             f"- [Sitemap]({base}/sitemap.xml)",
             "",
             "## Country mandate hubs",
@@ -734,6 +990,14 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "extracts the embedded XML safely and returns the report plus pdf_extraction metadata",
             f"- POST {base}/api/v1/validate/batch: JSON {{\"invoices\": [{{\"id\", \"xml\", \"profile\"}}]}}; "
             f"free tier up to {BATCH_FREE_MAX} invoices, Pro X-API-Key up to {BATCH_PRO_MAX}",
+            f"- POST {base}/api/v1/webhooks/stripe: Stripe invoice.finalized (Stripe-Signature HMAC-SHA256, 5-minute "
+            "tolerance) → EN 16931 XML + JSON compliance receipt; self-hosted operators set STRIPE_WEBHOOK_SECRET",
+            f"- POST {base}/api/v1/webhooks/woocommerce: WooCommerce order webhooks (X-WC-Webhook-Signature) for "
+            "processing / completed orders → EN 16931 XML + receipt",
+            f"- POST {base}/api/v1/webhooks/dry-run?source=stripe|woocommerce&format=xrechnung-ubl|en16931-ubl|facturx-cii: "
+            "map and validate a test payload, nothing stored",
+            f"- GET {base}/api/v1/webhooks/artifacts/{{id}} and /api/v1/webhooks/receipts/{{id}}: stored XML and receipt "
+            "(Pro X-API-Key)",
             f"- [Rule catalog]({base}/api/v1/rules): machine-readable rules",
             f"- [Samples]({base}/api/v1/samples): three SYNTHETIC EXAMPLE invoices",
             f"- [OpenAPI docs]({base}/docs)",

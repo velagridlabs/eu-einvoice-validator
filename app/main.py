@@ -28,7 +28,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import __version__
+from app import __version__, official
 from app.api_keys import bootstrap_key, verify_key
 from app.config import DEFAULT_SALT, Settings, get_settings
 from app.db import Database, TokenBucketRateLimiter, hash_ip
@@ -74,6 +74,28 @@ DOCS_CSP = (
 XML_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
 
 log = logging.getLogger("einvoice")
+
+VERDICT_SCOPE = (
+    "Public Beta. Official EN 16931 / XRechnung XSD + Schematron and official KSeF, Facturae and Veri*factu XSDs run "
+    "offline from a pinned bundle, plus VelaGrid arithmetic and hash checks. Verify independently before regulatory "
+    "submission while field QA of this engine is in progress."
+)
+
+
+def engine_health() -> dict[str, Any]:
+    engine = official.get_engine()
+    ok = engine.available
+    manifest = official.manifest()
+    return {
+        "status": "ok" if ok else "unavailable",
+        "error": None if ok else engine.error,
+        "bundle_version": official.bundle_version(),
+        "bundle_intact": not official.verify_bundle(),
+        "profiles": manifest.get("profiles", {}),
+        "versions": official.engine_versions(),
+        "official_rules": len(engine.rule_ids()) if ok else 0,
+        "load_ms": engine.load_ms,
+    }
 
 
 # --------------------------------------------------------------------------- templates & static hashing
@@ -267,9 +289,12 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     app = FastAPI(
         title="EuroInvoice Shield API",
         description=(
-            "Public Beta. XXE-safe, deterministic structural and business-rule pre-check for EN 16931 UBL/CII, XRechnung, "
-            "ZUGFeRD, Factur-X, KSeF FA(2)/FA(3), Facturae and Veri*factu. It does not yet run the official XSD and "
-            "Schematron artefacts, so a PASS is not an official compliance verdict: confirm with the official validators."
+            "Public Beta. XXE-safe, deterministic validation for EN 16931 UBL/CII, XRechnung, ZUGFeRD, Factur-X, "
+            "KSeF FA(2)/FA(3), Facturae and Veri*factu. The official XSD and Schematron artefacts (CEN EN 16931 1.3.16, "
+            "XRechnung 3.0.2, KSeF, Facturae and AEAT schemas) run offline from a pinned bundle; every issue names its "
+            "rule ID, artefact version, XPath and line. While the engine is in field QA a PASS is not a certified "
+            "compliance verdict: verify independently before regulatory submission. Also: Stripe and WooCommerce "
+            "webhooks that turn finalized invoices / orders into validated EN 16931 XML."
         ),
         version=__version__,
         docs_url="/docs",
@@ -391,10 +416,11 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "supported_profiles": [{"key": k, "label": v} for k, v in SUPPORTED_PROFILES.items()],
             "max_xml_bytes": MAX_XML_BYTES,
             "max_request_body_bytes": MAX_REQUEST_BODY_BYTES,
-            "verdict_scope": "structural and business-rule pre-check (Public Beta); not an official XSD/Schematron compliance verdict",
+            "verdict_scope": VERDICT_SCOPE,
             "max_pdf_bytes": MAX_PDF_BYTES,
             "batch": {"free_max_invoices": BATCH_FREE_MAX, "pro_max_invoices": BATCH_PRO_MAX, "max_body_bytes": MAX_BATCH_BODY_BYTES},
             "database": "ok" if database.ping() else "error",
+            "validation_engine": engine_health(),
         }
 
     @app.get("/api/v1/rules")
@@ -680,16 +706,17 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         lines = [
             "# EuroInvoice Shield by VelaGrid",
             "",
-            "> Public Beta. Hosted, XXE-safe structural and business-rule pre-check for European B2B e-invoices: "
+            "> Public Beta. Hosted, XXE-safe validation for European B2B e-invoices: "
             "EN 16931 UBL 2.1 and CII, XRechnung 3.0, ZUGFeRD 2.x, Factur-X 1.0 (XML or PDF/A-3), Polish KSeF FA(2)/FA(3), "
             "Spanish Facturae and Veri*factu. Exact Decimal VAT math, Veri*factu hash-chain recomputation, and advisory "
-            "IBAN / BIC / VAT ID / NIF checksums. It does not yet execute the official XSD and Schematron artefacts, so a "
-            "PASS is not an official compliance verdict: verify independently with the official validators (e.g. KoSIT).",
+            "IBAN / BIC / VAT ID / NIF checksums. The official XSD and Schematron artefacts (CEN EN 16931 1.3.16, "
+            "XRechnung 3.0.2, KSeF FA(2)/FA(3), Facturae 3.2.x, AEAT Veri*factu) run offline from a pinned bundle. "
+            "While the engine is in field QA a PASS is not a certified compliance verdict: verify independently.",
             "",
             f"Canonical site: {base}/",
             "",
             "## Pages",
-            f"- [Validator]({base}/): paste or upload an e-invoice XML or Factur-X / ZUGFeRD PDF and get a scored pre-check report",
+            f"- [Validator]({base}/): paste or upload an e-invoice XML or Factur-X / ZUGFeRD PDF and get a scored report with official rule IDs, XPaths and line numbers",
             f"- [Rule reference]({base}/rules): every check with its EN 16931 / national source",
             f"- [Country mandates]({base}/mandates): e-invoicing timelines, formats and rules for DE, FR, PL, ES",
             f"- [Sitemap]({base}/sitemap.xml)",

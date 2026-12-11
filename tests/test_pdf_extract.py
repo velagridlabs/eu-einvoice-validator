@@ -172,8 +172,8 @@ def test_api_invalid_zugferd_pdf_reports_rule_errors(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "FAIL"
-    assert sorted(e["rule_id"] for e in body["errors"]) == ["BR-CO-15", "FX-BT10-01"]
-    assert [w["rule_id"] for w in body["warnings"]] == ["IBAN-MOD97"]
+    assert sorted(e["rule_id"] for e in body["errors"]) == ["BR-CO-15"]
+    assert sorted(w["rule_id"] for w in body["warnings"]) == ["FX-BT10-01", "IBAN-MOD97"]
 
 
 def test_api_raw_application_pdf_body_with_profile_query(client):

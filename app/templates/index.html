@@ -34,7 +34,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
     <div class="hero-copy">
       <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>EN 16931 · 2026 mandates</p>
       <h1>Validate EU <span class="nowrap">e-invoices</span> before they bounce</h1>
-      <p class="lede">Business-rule pre-check for XRechnung, Factur-X, KSeF, Veri*factu — VAT math to the cent.</p>
+      <p class="lede">Official XSD + Schematron for XRechnung, Factur-X, KSeF, Veri*factu — VAT to the cent.</p>
 
       <form class="validator card" id="validator-form" action="/validate" method="post" enctype="multipart/form-data">
         <input type="hidden" name="profile" value="auto">
@@ -69,7 +69,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
       </form>
     </div>
 
-    <div class="sandbox{{ ' is-user' if user_result }}" data-sandbox aria-label="Live pre-check sandbox">
+    <div class="sandbox{{ ' is-user' if user_result }}" data-sandbox aria-label="Live validation sandbox">
       <div class="sb-bar">
         <span class="sb-dots" aria-hidden="true"><i></i><i></i><i></i></span>
         <span class="sb-path mono" data-sb-path>POST /api/v1/{{ 'validate-pdf' if user_pdf else 'validate' }}</span>

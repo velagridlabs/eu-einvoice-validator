@@ -1,0 +1,280 @@
+{
+  "bundle": "EuroInvoice Shield offline official validation bundle",
+  "bundle_version": "2026-12-11",
+  "engine": {
+    "xsd": "lxml / libxml2 XMLSchema (XSD 1.0), no_network, DTD/entities forbidden",
+    "schematron": "Saxon-HE (saxonche) running the officially compiled SchXslt XSLT 2.0 stylesheets"
+  },
+  "profiles": {
+    "en16931": "CEN EN 16931 validation artefacts 1.3.16",
+    "xrechnung": "XRechnung 3.0.2 Schematron 2.6.0 (KoSIT configuration 2026-08-31)",
+    "ubl": "OASIS UBL 2.1",
+    "cii": "UN/CEFACT CII D16B",
+    "ksef": "KSeF FA(2) 1-0E, FA(3) 1-0E",
+    "facturae": "Facturae 3.2 / 3.2.1 / 3.2.2",
+    "verifactu": "AEAT Veri*factu SuministroLR (2026-12-11 download)"
+  },
+  "sources": {
+    "kosit-xrechnung": {
+      "name": "KoSIT Validator Configuration XRechnung 3.0.2 (release 2026-08-31)",
+      "contains": [
+        "OASIS UBL 2.1 Invoice + CreditNote XSD (os-UBL-2.1)",
+        "UN/CEFACT CII D16B (SCRDM uncoupled) XSD",
+        "CEN EN 16931 validation artefacts 1.3.16 (compiled Schematron XSLT, UBL + CII)",
+        "XRechnung 3.0.2 Schematron 2.6.0 (compiled XSLT, UBL + CII)",
+        "scenarios.xml (scenario matching + customLevel severity overrides, as used by KoSIT Validator 1.6.3)"
+      ],
+      "url": "https://github.com/itplr-kosit/validator-configuration-xrechnung/releases/tag/release-2026-08-31",
+      "licenses": {
+        "configuration + XRechnung Schematron": "Apache-2.0 (KoSIT)",
+        "CEN EN 16931 validation artefacts": "EUPL-1.2 (CEN/TC 434, ConnectingEurope/eInvoicing-EN16931)",
+        "UBL 2.1 XSD": "OASIS IPR Policy (Copyright OASIS Open 2013; redistribution of unmodified schemas permitted)",
+        "UN/CEFACT CII D16B XSD": "UNECE / UN/CEFACT (free of charge for any use)"
+      },
+      "upstream_sha256": "2530cd107c414511c5d0462ec10f886910395abfca820db82e83d70bf01221a8"
+    },
+    "ksef": {
+      "name": "Polish KSeF logical structures FA(2) 1-0E and FA(3) 1-0E (+ DefinicjeTypy v10-0E)",
+      "url": "https://github.com/CIRFMF/ksef-docs (faktury/schemy/FA), commit 5e35900ad2a5aff16fd82a6ed63b87a92c15f38a",
+      "licenses": {
+        "all": "MIT (Copyright (c) 2025 Ministerstwo Finansów)"
+      }
+    },
+    "facturae": {
+      "name": "Spanish Facturae 3.2, 3.2.1 and 3.2.2 XSD",
+      "url": "https://www.facturae.gob.es/content/dam/facturae/formato/versiones/ (downloaded 2026-12-11)",
+      "licenses": {
+        "all": "Official public format of the Government of Spain (Orden HAP/1650/2015); freely published"
+      }
+    },
+    "verifactu": {
+      "name": "Spanish AEAT Veri*factu SuministroLR / SuministroInformacion XSD",
+      "url": "https://www2.agenciatributaria.gob.es/static_files/common/internet/dep/aplicaciones/es/aeat/tike/cont/ws/ (downloaded 2026-12-11)",
+      "licenses": {
+        "all": "Official public schema of the Agencia Estatal de Administración Tributaria; freely published"
+      }
+    },
+    "w3c-xmldsig": {
+      "name": "W3C XML Signature core schema (imported by Facturae and Veri*factu)",
+      "url": "http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd",
+      "licenses": {
+        "all": "W3C Software and Document License"
+      }
+    }
+  },
+  "files": {
+    "facturae/Facturaev3_2.xsd": {
+      "sha256": "97817decb7411f13e73f6d251a8b2dd7052e665eb32b680b9101a60f2a58d7a4",
+      "bytes": 177335,
+      "source": "facturae",
+      "rewrites": [
+        "schemaLocation http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd -> xmldsig-core-schema.xsd"
+      ]
+    },
+    "facturae/Facturaev3_2_1.xsd": {
+      "sha256": "47db89a8a624f2925b8dd1437fa037bd6374d7c5d4f4354a675b47f863ce698f",
+      "bytes": 183566,
+      "source": "facturae",
+      "rewrites": [
+        "schemaLocation http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd -> xmldsig-core-schema.xsd"
+      ]
+    },
+    "facturae/Facturaev3_2_2.xsd": {
+      "sha256": "2e5c2b09e9afc73ba4ceec6e70b0eea02c8279db56fe9e2949473561e5c543ed",
+      "bytes": 190028,
+      "source": "facturae",
+      "rewrites": [
+        "schemaLocation http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd -> xmldsig-core-schema.xsd"
+      ]
+    },
+    "facturae/xmldsig-core-schema.xsd": {
+      "sha256": "d102ad3df7664c307e0c2c776ba4a90513b1969974d8a940bae1a77f9f21e15d",
+      "bytes": 10292,
+      "source": "w3c-xmldsig"
+    },
+    "kosit-xrechnung/CHANGELOG.md": {
+      "sha256": "6b4f4f2f962e28f6adb455b6b5bbc356661f8d3bf8aa698aa2c5d1892d3c13e2",
+      "bytes": 14892,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/README.md": {
+      "sha256": "5be65e76f189eba5a66ebf80e39a86c64f20f905afece10ece42f2b9c42a787f",
+      "bytes": 2025,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/cii/16b/xsd/CrossIndustryInvoice_100pD16B.xsd": {
+      "sha256": "3baf143b90f289d62c5dfb086aa51fa183490a2d0b38a40c6b31dcae0760f2ba",
+      "bytes": 3078,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/cii/16b/xsd/CrossIndustryInvoice_QualifiedDataType_100pD16B.xsd": {
+      "sha256": "6649215914728652e883662bec1d3eab008c215e86a59f3bb417db9723ee8c5c",
+      "bytes": 36806,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/cii/16b/xsd/CrossIndustryInvoice_ReusableAggregateBusinessInformationEntity_100pD16B.xsd": {
+      "sha256": "1c42244298a863bcc0b5196983ff0a5d084fcabe58aea77ef82b242e7cd0ddfd",
+      "bytes": 99402,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/cii/16b/xsd/CrossIndustryInvoice_UnqualifiedDataType_100pD16B.xsd": {
+      "sha256": "04fce6f6f28521886731294be18a4e6bb5cb3003456457d99ad5c4d3e652f497",
+      "bytes": 6967,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/cii/16b/xsl/EN16931-CII-validation.xsl": {
+      "sha256": "0911e927f13f9ae2cdc7f973643f27bf0ad3c5da02483c04a5b8a47eb4822199",
+      "bytes": 934750,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/CCTS_CCT_SchemaModule-2.1.xsd": {
+      "sha256": "dd546e4809df86b6445589f69f0d6c9df162840ae386574ddfc1da7638103e15",
+      "bytes": 45268,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-CommonAggregateComponents-2.1.xsd": {
+      "sha256": "580b5af6f68f7f556bd15945ba0e819cbf561442c81694f9b9468036ebedec4d",
+      "bytes": 256745,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-CommonBasicComponents-2.1.xsd": {
+      "sha256": "a3b349bf92e5cff26e303d2f05b7e00c884dcafcfd9e12755fb80289abf5e22e",
+      "bytes": 219704,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-CommonExtensionComponents-2.1.xsd": {
+      "sha256": "ad7a4e490978adfbcfc5ec0bb20941cf11ac960ccf0c4de8791a7c731a8dbe87",
+      "bytes": 9491,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-CommonSignatureComponents-2.1.xsd": {
+      "sha256": "4fa9e2370100040fe14c43e135ef77e2eb66b21cb8dbfc2ffb8d82ae991fe92e",
+      "bytes": 3824,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-CoreComponentParameters-2.1.xsd": {
+      "sha256": "8be3379dbdcbcc7802fafdd16bac72c48fff1c0bb364213a31a17911dd06100b",
+      "bytes": 3173,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-ExtensionContentDataType-2.1.xsd": {
+      "sha256": "fcee77a11870208e6377ea6311b9f2a050bca24bdad8606ea02d71e9f9e72f8d",
+      "bytes": 4314,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-QualifiedDataTypes-2.1.xsd": {
+      "sha256": "7dcb156e610239c97ae70940cf4653b88e48c3595bf5f56a2204a32e2893e6cf",
+      "bytes": 3590,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-SignatureAggregateComponents-2.1.xsd": {
+      "sha256": "9234c2ca48dbfa9a22a786112bb075c5922a305170920eaab1e3c04fa0b7344b",
+      "bytes": 5059,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-SignatureBasicComponents-2.1.xsd": {
+      "sha256": "0fbe2d7afff0c1e11164b8ec83e13f18801021c3c87e390a9d76f9cf862f6a64",
+      "bytes": 4016,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-UnqualifiedDataTypes-2.1.xsd": {
+      "sha256": "09052d406b4293e2a5f9c2bfee6df10ad4d8d5f0b36e24a6349d7f7936d89eb6",
+      "bytes": 27300,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-XAdESv132-2.1.xsd": {
+      "sha256": "a4f726bcf8cc3f7d9ffa4dab99e005535a8e8b60dced1e5d94578d2e05afa96e",
+      "bytes": 21664,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-XAdESv141-2.1.xsd": {
+      "sha256": "1fa4625e9cefcb7a9abb5ac1b64315547450031eece8a55bd584e4ba4b79dbc1",
+      "bytes": 1316,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/common/UBL-xmldsig-core-schema-2.1.xsd": {
+      "sha256": "101909c9f06456d61ddcc4fb982f1d40dc357b439f393b1a2eb46e42acd60809",
+      "bytes": 10750,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/maindoc/UBL-CreditNote-2.1.xsd": {
+      "sha256": "1e117b6c1ab713604b29b0d685442a81a0c78a82575445ee8c43e6050cda7454",
+      "bytes": 8738,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsd/maindoc/UBL-Invoice-2.1.xsd": {
+      "sha256": "3a5aacd823f0e5b8f25ae7b5191c2002d5333ba351d87de9371ed62dca2b2b0c",
+      "bytes": 8948,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/ubl/2.1/xsl/EN16931-UBL-validation.xsl": {
+      "sha256": "759f2d2e830c7fd1d5a6e8b4f61e5dbafc7a7805862c4ae1c749eeac6adde698",
+      "bytes": 1082235,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/xrechnung/3.0.2/xsl/XRechnung-CII-validation.xsl": {
+      "sha256": "ec54f662803a87f527ec606d1320bc404f1657a848af6a76f37f32905e4aac40",
+      "bytes": 189030,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/resources/xrechnung/3.0.2/xsl/XRechnung-UBL-validation.xsl": {
+      "sha256": "e32d831668facbbd5136cc0119bf1dd6f92ac20738aa3b3f021586f5a305c738",
+      "bytes": 175293,
+      "source": "kosit-xrechnung"
+    },
+    "kosit-xrechnung/scenarios.xml": {
+      "sha256": "3e8161a39dfaa6aea4d990b279aab848be4f4c6169e820f354a159bda7693fb0",
+      "bytes": 40562,
+      "source": "kosit-xrechnung"
+    },
+    "ksef/bazowe/ElementarneTypyDanych_v10-0E.xsd": {
+      "sha256": "8daf4d3771de200b26b697294cc906a2add3de9acfbbd97f4b1bd4fc0e5ecb2f",
+      "bytes": 12154,
+      "source": "ksef"
+    },
+    "ksef/bazowe/KodyKrajow_v10-0E.xsd": {
+      "sha256": "48be2a9f181d7ff80f185c62491ba12604c5cacbbe21af8e2aaaf2c585bbd214",
+      "bytes": 39446,
+      "source": "ksef"
+    },
+    "ksef/bazowe/StrukturyDanych_v10-0E.xsd": {
+      "sha256": "cb08348374598e1e716e086c40d740390fb9e1bfa3aba1f4ec4cba0e1ef6d60f",
+      "bytes": 31473,
+      "source": "ksef"
+    },
+    "ksef/schemat_FA(2)_v1-0E.xsd": {
+      "sha256": "5c3b83873d44ad94699ba3de0a9fe93d16dffa82729e2740334c047342dd55ae",
+      "bytes": 170607,
+      "source": "ksef",
+      "rewrites": [
+        "schemaLocation http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/StrukturyDanych_v10-0E.xsd -> bazowe/StrukturyDanych_v10-0E.xsd"
+      ]
+    },
+    "ksef/schemat_FA(3)_v1-0E.xsd": {
+      "sha256": "945c2ce5345b9906f827f2421fbed81e827093a66bc02c3881cbee6bfbc05b25",
+      "bytes": 183731,
+      "source": "ksef",
+      "rewrites": [
+        "schemaLocation http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/StrukturyDanych_v10-0E.xsd -> bazowe/StrukturyDanych_v10-0E.xsd"
+      ]
+    },
+    "verifactu/SuministroInformacion.xsd": {
+      "sha256": "34ef72b3f5ba2c6c5cd2d9a7c3b5b7b226b59d754e569c5c74a04d1c27762989",
+      "bytes": 49506,
+      "source": "verifactu",
+      "rewrites": [
+        "schemaLocation http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd -> xmldsig-core-schema.xsd"
+      ]
+    },
+    "verifactu/SuministroLR.xsd": {
+      "sha256": "cbdac8d427cc5ab5d77ca48974cab0f35d6bb819c4c66db361681e3710aeba36",
+      "bytes": 1573,
+      "source": "verifactu"
+    },
+    "verifactu/xmldsig-core-schema.xsd": {
+      "sha256": "d102ad3df7664c307e0c2c776ba4a90513b1969974d8a940bae1a77f9f21e15d",
+      "bytes": 10292,
+      "source": "w3c-xmldsig"
+    }
+  }
+}

@@ -29,6 +29,10 @@ class Issue(BaseModel):
     expected: str | None = None
     actual: str | None = None
     url: str
+    source: str | None = None  # "velagrid" | "xsd:<schema version>" | "schematron:<artefact version>"
+    xpath: str | None = None
+    line: int | None = None
+    flag: str | None = None
 
 
 class ValidationResult(BaseModel):
@@ -45,6 +49,8 @@ class ValidationResult(BaseModel):
     warnings: list[Issue]
     info: list[str]
     document: dict | None
+    official_validation: dict | None = None
+    verdict_source: str | None = None
     elapsed_ms: float
 
 

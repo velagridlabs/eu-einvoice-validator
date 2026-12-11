@@ -47,7 +47,7 @@
         <ul class="format-grid">
           {% for f in mandate.formats %}
           <li class="format-card">
-            <span class="format-top"><span class="format-name">{{ f.name }}</span><span class="format-badge mono {{ 'is-on' if f.validated else 'is-off' }}">{{ 'Pre-checked here' if f.validated else 'Not checked yet' }}</span></span>
+            <span class="format-top"><span class="format-name">{{ f.name }}</span><span class="format-badge mono {{ 'is-on' if f.validated else 'is-off' }}">{{ 'Validated here' if f.validated else 'Not checked yet' }}</span></span>
             <span class="format-syntax mono">{{ f.syntax }}</span>
             <span class="format-note">{{ f.note }}</span>
           </li>

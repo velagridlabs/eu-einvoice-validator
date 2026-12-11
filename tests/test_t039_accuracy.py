@@ -48,14 +48,16 @@ def test_placeholder_ids_from_official_suites_warn_but_pass():
            .replace("DE89370400440532013000", "DE12123456789012345678").replace("COBADEFFXXX", "[BIC]"))
     r = run(xml)
     assert r["valid"] is True and r["status"] == "WARN" and r["errors"] == []
-    assert set(ids(r, "warnings")) == {"VAT-FMT-01", "IBAN-MOD97", "BIC-FMT-01"}
+    # VelaGrid checksum advisories + the official XRechnung BR-DE-19 warning (IBAN check digits).
+    assert set(ids(r, "warnings")) == {"VAT-FMT-01", "IBAN-MOD97", "BIC-FMT-01", "BR-DE-19"}
 
 
 def test_rounded_unit_price_only_warns():
     """Stratum J 'unit_price_shown_rounded': CALC-LINE-01 is advisory, BR-CO-10 still holds."""
     r = run(XRECHNUNG_VALID.replace('<cbc:PriceAmount currencyID="EUR">49.90', '<cbc:PriceAmount currencyID="EUR">49.9'
                                      ).replace('<cbc:PriceAmount currencyID="EUR">125.00', '<cbc:PriceAmount currencyID="EUR">124.99'))
-    assert r["valid"] is True and ids(r, "warnings") == ["CALC-LINE-01"]
+    # CALC-LINE-01 (VelaGrid) and the official Peppol-derived PEPPOL-EN16931-R120 line-amount warning.
+    assert r["valid"] is True and ids(r, "warnings") == ["CALC-LINE-01", "PEPPOL-EN16931-R120"]
 
 
 # ---------------------------------------------------------------- BR-49 (fix 3)
@@ -64,8 +66,12 @@ def test_rounded_unit_price_only_warns():
 def test_br49_not_required_without_payment_instructions():
     """Stratum J 'en16931_without_payment_means': EN 16931 does not require BG-16."""
     xml = re.sub(r"\s*<cac:PaymentMeans>.*?</cac:PaymentMeans>", "", XRECHNUNG_VALID, flags=re.S)
-    r = run(xml)
-    assert r["valid"] is True and "BR-49" not in ids(r)
+    plain = xml.replace("urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0</cbc:CustomizationID>",
+                        "urn:cen.eu:en16931:2017</cbc:CustomizationID>")
+    r = run(plain)
+    assert r["valid"] is True and "BR-49" not in ids(r), r["errors"]
+    # XRechnung (unlike core EN 16931) does require BG-16: the official BR-DE-1 rule fires.
+    assert ids(run(xml)) == ["BR-DE-1"]
 
 
 def test_br49_fires_when_payment_instruction_lacks_code():
@@ -98,22 +104,26 @@ def test_fx_bt10_never_fires_on_generic_en16931_cii():
 
 
 def test_fx_bt10_still_fires_on_french_facturx():
+    """French routing hint stays visible, as an advisory: EN 16931 / Factur-X do not require BT-10."""
     r = run(FACTURX_BROKEN)
-    assert r["profile_key"] == "facturx" and "FX-BT10-01" in ids(r)
+    assert r["profile_key"] == "facturx" and "FX-BT10-01" in ids(r, "warnings") and "FX-BT10-01" not in ids(r)
 
 
 # ---------------------------------------------------------------- IBAN-FMT-01 (fix 7)
 
 
-def test_sepa_credit_transfer_with_non_iban_text_is_an_error():
-    """Benchmark mutant 'id_iban_not_an_iban' (0/5 detected at cb5af52)."""
+def test_sepa_credit_transfer_with_non_iban_text_is_flagged():
+    """Benchmark mutant 'id_iban_not_an_iban'. Official EN 16931 accepts any account ID and XRechnung's own BR-DE-19
+    is a warning, so since T-029 IBAN-FMT-01 is an advisory next to the official verdict (CEN example
+    BIS3_Invoice_positive.XML carries '1234567891234' with code 58 and is officially valid)."""
     r = run(XRECHNUNG_VALID.replace("DE89370400440532013000", "1234567890"))
-    assert r["valid"] is False and ids(r) == ["IBAN-FMT-01"]
+    assert r["valid"] is True and {"IBAN-FMT-01", "BR-DE-19"} <= set(ids(r, "warnings"))
+    assert RULES_BY_ID["IBAN-FMT-01"].severity == "error"  # still an error without an official layer (pre-check)
 
 
-def test_cii_sepa_iban_garbage_is_an_error():
+def test_cii_sepa_iban_garbage_is_flagged():
     r = run(FACTURX_VALID.replace("FR7630006000011234567890189", "not an iban"))
-    assert "IBAN-FMT-01" in ids(r)
+    assert "IBAN-FMT-01" in ids(r, "warnings")
 
 
 def test_non_sepa_credit_transfer_accepts_proprietary_account():
@@ -143,7 +153,8 @@ def test_zero_rate_category_must_be_exactly_zero():
     xml = (XRECHNUNG_VALID.replace("<cbc:Percent>19</cbc:Percent>\n        <cac:TaxScheme>", "<cbc:Percent>0</cbc:Percent>\n        <cac:TaxScheme>")
            .replace('<cbc:TaxAmount currencyID="EUR">265.94</cbc:TaxAmount>\n      <cac:TaxCategory>',
                     '<cbc:TaxAmount currencyID="EUR">0.50</cbc:TaxAmount>\n      <cac:TaxCategory>'))
-    assert "BR-S-09" in ids(run(xml))
+    r = run(xml)
+    assert r["valid"] is False and {"BR-CO-14", "BR-CO-17"} <= set(ids(r))  # official CEN rules, exact to the cent
 
 
 @pytest.mark.parametrize("grand,ok", [("1381.20", True), ("1381.21", False), ("1381.19", False), ("1382.20", False)])
@@ -164,11 +175,11 @@ def test_xrechnung_extension_third_party_payments_count_toward_amount_due():
     ext = XRECHNUNG_VALID.replace(
         "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0</cbc:CustomizationID>",
         "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0#conformant#urn:xeinkauf.de:kosit:extension:xrechnung_3.0</cbc:CustomizationID>",
-    ).replace("<cac:PaymentTerms>", '<cac:PrepaidPayment><cbc:ID>MobilesBezahlen</cbc:ID><cbc:PaidAmount currencyID="EUR">19.96</cbc:PaidAmount>'
-              "<cbc:InstructionID>Fremdleistung</cbc:InstructionID></cac:PrepaidPayment>\n  <cac:PaymentTerms>"
+    ).replace("</cac:PaymentTerms>", '</cac:PaymentTerms>\n  <cac:PrepaidPayment><cbc:ID>MobilesBezahlen</cbc:ID><cbc:PaidAmount currencyID="EUR">19.96</cbc:PaidAmount>'
+              "<cbc:InstructionID>Fremdleistung</cbc:InstructionID></cac:PrepaidPayment>"
               ).replace('<cbc:PayableAmount currencyID="EUR">1665.64', '<cbc:PayableAmount currencyID="EUR">1685.60')
-    assert run(ext)["valid"] is True
-    assert "BR-CO-16" in ids(run(ext.replace("1685.60", "1685.61")))
+    assert run(ext)["valid"] is True, run(ext)["errors"]
+    assert "BR-DEX-09" in ids(run(ext.replace("1685.60", "1685.61")))  # official XRechnung Extension rule
 
 
 def test_xs_decimal_trailing_dot_is_a_number():
@@ -200,9 +211,10 @@ def test_zugferd_2p0_minimum_without_lines_passes_br16_and_skips_br_co_16():
     assert not {"BR-16", "BR-CO-16", "FX-PROFILE-01"} & set(ids(r))
 
 
-def test_unknown_profile_urn_still_rejected():
+def test_unknown_profile_urn_still_flagged():
+    """Official EN 16931 rules only require BT-24 to be present, so an unknown Factur-X URN is an advisory."""
     r = run(FACTURX_VALID.replace("<ram:ID>urn:cen.eu:en16931:2017</ram:ID>", "<ram:ID>urn:factur-x.eu:1p0:en16931</ram:ID>"), "facturx")
-    assert "FX-PROFILE-01" in ids(r)
+    assert "FX-PROFILE-01" in ids(r, "warnings")
 
 
 # ---------------------------------------------------------------- KSeF (fix 4)
@@ -218,7 +230,9 @@ def test_ksef_valid_fixture_passes():
 
 def test_ksef_fa3_namespace_is_recognised():
     fa3 = (KSEF_VALID.replace("http://crd.gov.pl/wzor/2023/06/29/12648/", NS_FA3)
-           .replace('kodSystemowy="FA (2)"', 'kodSystemowy="FA (3)"').replace("<WariantFormularza>2<", "<WariantFormularza>3<"))
+           .replace('kodSystemowy="FA (2)"', 'kodSystemowy="FA (3)"').replace("<WariantFormularza>2<", "<WariantFormularza>3<")
+           # FA(3) adds the mandatory JST / GV flags to Podmiot2 (official FA(3) XSD).
+           .replace("</Adres>\n  </Podmiot2>", "</Adres>\n    <JST>2</JST>\n    <GV>2</GV>\n  </Podmiot2>"))
     r = run(fa3)
     assert r["valid"] is True and r["detected_profile"] == "KSeF FA(3) · Poland", r["errors"]
 
@@ -478,15 +492,19 @@ def test_no_official_compliance_overclaims(client, path):
     assert ("deckme" + ".io") not in r.text and ("Kkor" + "dik") not in r.text
 
 
-def test_home_frames_tool_as_pre_check_with_beta_notice(client):
+def test_home_keeps_beta_notice_and_names_the_official_engine(client):
+    """T-029: the official artefacts now run, but the Public Beta notice stays until field QA passes."""
     html = client.get("/").text
-    assert "Public Beta" in html and "pre-check" in html.lower()
-    assert "official XSD" in html or "official validators" in html
+    assert "Public Beta" in html and "Verify <span class=\"nowrap\">e-invoices</span> independently" in html
+    assert "Official XSD" in html and "field QA" in html
+    assert "Structural pre-check only" not in html  # stale claim from before the engine existed
 
 
 def test_llms_and_openapi_state_the_verdict_scope(client):
     llms = client.get("/llms.txt").text
-    assert "Public Beta" in llms and "pre-check" in llms and "not an official compliance verdict" in llms
-    assert "not an official compliance verdict" in client.get("/openapi.json").json()["info"]["description"]
+    assert "Public Beta" in llms and "not a certified compliance verdict" in llms and "1.3.16" in llms
+    assert "does not yet" not in llms
+    desc = client.get("/openapi.json").json()["info"]["description"]
+    assert "not a certified compliance verdict" in desc and "does not yet" not in desc
     health = client.get("/api/v1/health").json()
-    assert "pre-check" in health["verdict_scope"] and health["max_xml_bytes"] == MAX_XML_BYTES
+    assert "Verify independently" in health["verdict_scope"] and health["max_xml_bytes"] == MAX_XML_BYTES

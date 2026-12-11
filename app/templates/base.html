@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}EuroInvoice Shield — EU e-invoice validator{% endblock %}</title>
-  <meta name="description" content="{% block description %}Public Beta pre-check for XRechnung, ZUGFeRD, Factur-X, KSeF FA(2)/FA(3), Facturae and Veri*factu e-invoices: EN 16931 structure and business rules, exact Decimal VAT math, XXE-safe parsing.{% endblock %}">
+  <meta name="description" content="{% block description %}Public Beta validator for XRechnung, ZUGFeRD, Factur-X, KSeF FA(2)/FA(3), Facturae and Veri*factu e-invoices: official EN 16931 XSD + Schematron run offline, exact Decimal VAT math, XXE-safe parsing.{% endblock %}">
   {% if canonical_url %}<link rel="canonical" href="{{ canonical_url }}">{% endif %}
   <meta name="theme-color" content="#2563EB">
   <meta property="og:title" content="{{ self.title() }}">
@@ -46,7 +46,7 @@
   </header>
   <aside class="beta-banner" role="status" aria-label="Public Beta notice">
     <div class="container beta-row">
-      <p class="beta-text"><strong class="beta-tag">Public Beta</strong> Structural pre-check only while official XSD &amp; Schematron validation is in progress. Verify <span class="nowrap">e-invoices</span> independently before regulatory submission.</p>
+      <p class="beta-text"><strong class="beta-tag">Public Beta</strong> Official XSD &amp; Schematron engine in field QA. Verify <span class="nowrap">e-invoices</span> independently before regulatory submission.</p>
     </div>
   </aside>
   <main id="main">

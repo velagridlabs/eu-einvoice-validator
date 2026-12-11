@@ -34,11 +34,13 @@ def test_facturx_sample_has_two_errors_and_iban_warning():
     status, r = validate_document(FACTURX_BROKEN)
     assert status == 200
     assert r["status"] == "FAIL" and r["valid"] is False
-    assert ids(r) == ["BR-CO-15", "FX-BT10-01"]
-    assert ids(r, "warnings") == ["IBAN-MOD97"]  # checksum failures are advisory since T-039
+    # Official CEN Schematron decides the verdict; VelaGrid's BT-10 routing hint is advisory since T-029.
+    assert ids(r) == ["BR-CO-15"]
+    assert ids(r, "warnings") == ["FX-BT10-01", "IBAN-MOD97"]  # checksum failures are advisory since T-039
     assert r["profile_key"] == "facturx"
     br = next(e for e in r["errors"] if e["rule_id"] == "BR-CO-15")
-    assert br["expected"] == "1381.20" and br["actual"] == "1318.20"
+    assert br["source"].startswith("schematron:CEN EN 16931") and br["line"] and br["xpath"] == "/rsm:CrossIndustryInvoice[1]"
+    assert r["official_validation"]["status"] == "failed" and r["official_validation"]["scenario"] == "EN16931 (CII)"
 
 
 def test_ksef_sample_fails_nip_and_p15():
@@ -82,7 +84,7 @@ def test_facturx_bad_siren_and_profile_urn():
     broken = FACTURX_BROKEN.replace('schemeID="0002">123456782', 'schemeID="0002">123456789').replace(
         "<ram:ID>urn:cen.eu:en16931:2017</ram:ID>", "<ram:ID>urn:factur-x.eu:1p0:en16931</ram:ID>")
     _, r = validate_document(broken, "facturx")
-    assert "FX-PROFILE-01" in ids(r) and "FX-SIRET-01" in ids(r, "warnings")
+    assert "FX-PROFILE-01" in ids(r, "warnings") and "FX-SIRET-01" in ids(r, "warnings")
 
 
 def test_zugferd_detected_for_german_seller():
@@ -102,7 +104,8 @@ def test_xrechnung_missing_buyer_reference_and_endpoints():
     xml = (XRECHNUNG_VALID.replace("<cbc:BuyerReference>04011000-1234512345-06</cbc:BuyerReference>", "")
            .replace('<cbc:EndpointID schemeID="EM">rechnung@nordlicht-synthetic.example</cbc:EndpointID>', ""))
     _, r = validate_document(xml)
-    assert {"BR-DE-15", "XR-EADDR-01"} <= set(ids(r))
+    assert "BR-DE-15" in ids(r) and "XR-EADDR-01" in ids(r, "warnings")
+    assert {"PEPPOL-EN16931-R020"} <= set(ids(r))  # official XRechnung: seller electronic address is mandatory
 
 
 def test_xrechnung_leitweg_check_digit_is_warning():
@@ -122,7 +125,9 @@ def test_forced_xrechnung_profile_on_plain_en16931_ubl_warns_on_urn():
 def test_ubl_credit_note_detected():
     credit = (XRECHNUNG_VALID.replace("Invoice-2", "CreditNote-2").replace("<Invoice ", "<CreditNote ").replace("</Invoice>", "</CreditNote>")
               .replace("<cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>", "<cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode>")
-              .replace("cac:InvoiceLine", "cac:CreditNoteLine").replace("cbc:InvoicedQuantity", "cbc:CreditedQuantity"))
+              .replace("cac:InvoiceLine", "cac:CreditNoteLine").replace("cbc:InvoicedQuantity", "cbc:CreditedQuantity")
+              # UBL 2.1 CreditNote has no cbc:DueDate (the official XSD rejects it); the due date moves to PaymentMeans.
+              .replace("  <cbc:DueDate>2026-02-14</cbc:DueDate>\n", ""))
     _, r = validate_document(credit)
     assert r["format_family"] == "UBL 2.1" and r["status"] == "PASS", r["errors"]
 
@@ -267,6 +272,9 @@ def test_every_issue_references_a_catalog_rule():
     for xml in [s.xml for s in SAMPLES.values()] + [FACTURAE_VALID, VERIFACTU_VALID, XXE]:
         _, r = validate_document(xml)
         for issue in r["errors"] + r["warnings"]:
+            if issue.get("source", "velagrid").startswith("schematron:"):  # official rule IDs link to the official catalogue
+                assert issue["url"] == f"/rules/official/{issue['rule_id']}"
+                continue
             assert issue["rule_id"] in RULES_BY_ID
             assert issue["url"] == f"/rules/{issue['rule_id']}"
 

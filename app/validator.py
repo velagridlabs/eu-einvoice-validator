@@ -6,8 +6,15 @@
   tolerance; line and national arithmetic keep a ±0.01 rounding tolerance.
 * Syntaxes: UBL 2.1, UN/CEFACT CII, KSeF FA(2)/FA(3), Facturae 3.2.x, AEAT Veri*factu.
 
-This is a structural and business-rule pre-check. It does not execute the official XSD or Schematron artefacts,
-so a PASS here is not an official compliance verdict.
+Layered verdict:
+
+1. **Official layer** (`app.official`): the bundled official XSD and compiled Schematron artefacts (CEN EN 16931
+   1.3.16, XRechnung 3.0.2, UBL 2.1, CII D16B, KSeF FA(2)/FA(3), Facturae 3.2.x, AEAT Veri*factu) run offline.
+   For UBL / CII the Schematron result is authoritative: hand-written checks that duplicate an evaluated official
+   rule are dropped, and hand-written errors that are not official rules become advisory warnings (except
+   calendar-date and decimal-lexical defects, which the CII Schematron cannot see).
+2. **VelaGrid layer** (this module): exact Decimal arithmetic for KSeF / Facturae / Veri*factu (their XSDs cannot
+   check sums), the Veri*factu Huella chain hash, identifier checksums (advisory), PDF/A-3 packaging checks.
 """
 
 from __future__ import annotations
@@ -24,6 +31,9 @@ from xml.etree.ElementTree import Element, ParseError
 
 import defusedxml.ElementTree as SafeET
 from defusedxml import DefusedXmlException
+from lxml import etree as LET
+
+from app import official
 
 from app.identifiers import (
     VAT_PREFIXES,
@@ -316,6 +326,12 @@ def _required(ctx: Ctx, rule_id: str, value: str | None, label: str) -> bool:
 # --------------------------------------------------------------------------- parsing
 
 
+def payload_bytes(data: bytes | str) -> bytes:
+    """The exact bytes both parsers see: UTF-8 for text payloads, BOM and leading whitespace stripped."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return raw.lstrip(b"\xef\xbb\xbf").lstrip()
+
+
 def parse_xml(data: bytes | str) -> Element:
     raw = data.encode("utf-8") if isinstance(data, str) else data
     if len(raw) > MAX_XML_BYTES:
@@ -357,6 +373,10 @@ def detect_family(root: Element) -> str | None:
 
 def find_verifactu_record(root: Element) -> Element | None:
     name = local(root.tag)
+    if name == "Envelope":  # SOAP submission: <soapenv:Envelope><soapenv:Body><sum:RegFactuSistemaFacturacion>
+        body = lchild(root, "Body")
+        payload = next(iter(body), None) if body is not None else None
+        return find_verifactu_record(payload) if payload is not None and local(payload.tag) != "Envelope" else None
     if name in ("RegistroFacturacionAlta", "RegistroAlta"):
         return root
     if name == "RegFactuSistemaFacturacion":
@@ -1063,7 +1083,7 @@ def _base_result(started: float) -> dict[str, Any]:
     return {
         "valid": False, "score": 0, "status": "FAIL", "detected_profile": None, "profile_key": None,
         "format_family": None, "summary": "", "checks_passed": 0, "passed_rules": [], "errors": [], "warnings": [], "info": [],
-        "document": None, "elapsed_ms": 0.0,
+        "document": None, "official_validation": None, "verdict_source": None, "elapsed_ms": 0.0,
     }
 
 
@@ -1085,7 +1105,8 @@ def rejected_result(exc: DocumentRejected, started: float | None = None) -> dict
 
 
 def score_for(errors: int, warnings: int) -> int:
-    score = max(0, 100 - 20 * errors - 5 * warnings)
+    # Official Schematron emits many advisory warnings on valid invoices: their penalty is capped at 30 points.
+    score = max(0, 100 - 20 * errors - min(30, 5 * warnings))
     return min(score, 64) if errors else score
 
 
@@ -1125,7 +1146,7 @@ def validate_document(data: bytes | str, profile: str = "auto", *,
     except DocumentRejected as exc:
         return exc.status_code, rejected_result(exc, started)
     try:
-        return 200, _validate_tree(root, profile, started, hybrid_pdf_issues)
+        return 200, _validate_tree(root, profile, started, hybrid_pdf_issues, raw=payload_bytes(data))
     except DocumentRejected as exc:
         return exc.status_code, rejected_result(exc, started)
     except Exception:  # pragma: no cover - defensive: malformed-but-parseable input must never 500
@@ -1134,7 +1155,7 @@ def validate_document(data: bytes | str, profile: str = "auto", *,
 
 
 def _validate_tree(root: Element, profile: str, started: float,
-                   hybrid_pdf_issues: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+                   hybrid_pdf_issues: list[tuple[str, str]] | None = None, *, raw: bytes | None = None) -> dict[str, Any]:
     family = detect_family(root)
     if family is None:
         raise DocumentRejected(422, "XML-FMT-01", f"Unrecognised root element <{local(root.tag)}>; expected UBL, CII, KSeF FA(2)/FA(3), Facturae or Veri*factu.")
@@ -1182,11 +1203,18 @@ def _validate_tree(root: Element, profile: str, started: float,
         key, label = "verifactu", "Veri*factu RegistroAlta · Spain"
         result["document"] = run_verifactu(ctx, find_verifactu_record(root))
 
-    errors = [i for i in ctx.issues if i["severity"] == "error"]
-    warnings = [i for i in ctx.issues if i["severity"] == "warning"]
+    report = run_official(raw, family) if raw is not None else official.OfficialReport(
+        "unavailable", note="Official engine not run for this call.")
+    issues, official_passed = merge_official(ctx, report, family)
+    errors = [i for i in issues if i["severity"] == "error"]
+    warnings = [i for i in issues if i["severity"] == "warning"]
     status = "FAIL" if errors else ("WARN" if warnings else "PASS")
     score = score_for(len(errors), len(warnings))
-    ctx.info.insert(0, f"Detected {label}; {len(ctx.rules_seen)} rules evaluated.")
+    ctx.info.insert(0, f"Detected {label}; {len(ctx.rules_seen)} VelaGrid rules evaluated.")
+    ctx.info.insert(1, official_info(report))
+    result["official_validation"] = report.summary()
+    result["verdict_source"] = ("official XSD + Schematron + VelaGrid checks" if report.schematron_run else
+                                "official XSD + VelaGrid checks" if report.xsd_valid is not None else "VelaGrid pre-check only")
     result.update(
         valid=not errors,
         score=score,
@@ -1194,14 +1222,71 @@ def _validate_tree(root: Element, profile: str, started: float,
         detected_profile=label,
         profile_key=key,
         summary=f"{status} · {score}/100 — {len(errors)} error{'s' if len(errors) != 1 else ''}, "
-                f"{len(warnings)} warning{'s' if len(warnings) != 1 else ''}, {ctx.checks_passed} checks passed",
-        checks_passed=ctx.checks_passed,
-        passed_rules=sorted(ctx.rules_passed - {i["rule_id"] for i in ctx.issues}),
+                f"{len(warnings)} warning{'s' if len(warnings) != 1 else ''}, {ctx.checks_passed + official_passed} checks passed",
+        checks_passed=ctx.checks_passed + official_passed,
+        passed_rules=sorted(ctx.rules_passed - {i["rule_id"] for i in issues}),
         errors=errors,
         warnings=warnings,
         info=ctx.info,
     )
     return _finish(result, started)
+
+
+# Hand-written defects that stay errors next to the official Schematron: CII dates are plain strings to the
+# CII XSD/Schematron (30 February passes), decimals are lexical, and PDF / profile errors are about the request.
+HARD_ERRORS = frozenset({"FMT-DATE-01", "FMT-DEC-01", "PDF-XML-02", "PROFILE-01"})
+ADVISORY_NOTE = " (VelaGrid advisory: not an official EN 16931 / XRechnung rule, so it does not fail the invoice.)"
+
+
+def run_official(raw: bytes, family: str) -> official.OfficialReport:
+    engine = official.get_engine()
+    if not engine.available:
+        return official.OfficialReport("unavailable", note=f"Official engine unavailable: {engine.error}")
+    try:
+        lroot = official.parse_document(raw)
+    except (LET.XMLSyntaxError, official.OfficialEngineError, ValueError) as exc:
+        message = " ".join(str(exc).split())[:300]
+        issue = official._issue("XSD-01", "error", "Structure violates the official schema",
+                                f"libxml2 refused the document before schema validation: {message}",
+                                source="xsd:libxml2", xpath=None, line=None, url="/rules/XSD-01")
+        return official.OfficialReport("failed", scenario="libxml2 parse", issues=[issue], xsd_valid=False,
+                                       note="The schema engine could not parse the document within its safety limits.")
+    try:
+        return engine.validate(lroot, family)
+    except Exception as exc:  # pragma: no cover - defensive: never 500 on engine trouble, fall back to the pre-check
+        log.exception("official engine failed on a parseable document")
+        return official.OfficialReport("unavailable", note=f"Official engine error ({type(exc).__name__}); verdict from the pre-check only.")
+
+
+def merge_official(ctx: Ctx, report: official.OfficialReport, family: str) -> tuple[list[dict[str, Any]], int]:
+    """Combine VelaGrid issues with official ones. Returns (issues, official checks passed)."""
+    for issue in ctx.issues:
+        issue.setdefault("source", "velagrid")
+        issue.setdefault("xpath", None)
+        issue.setdefault("line", None)
+    if report.status not in ("passed", "failed"):
+        return list(ctx.issues), 0
+    issues: list[dict[str, Any]] = []
+    authoritative = family in ("ubl", "cii") and report.schematron_run
+    for issue in ctx.issues:
+        rid = issue["rule_id"]
+        if authoritative and rid in report.evaluated_rule_ids:
+            continue  # the official artefact evaluated this rule: its verdict wins
+        if authoritative and issue["severity"] == "error" and rid not in HARD_ERRORS:
+            issue = {**issue, "severity": "warning", "message": issue["message"] + ADVISORY_NOTE}
+        issues.append(issue)
+    issues.extend(report.issues)
+    failed = {i["rule_id"] for i in report.issues if i["source"].startswith("schematron")}
+    passed = len(report.evaluated_rule_ids - failed) + (1 if report.xsd_valid else 0)
+    return issues, passed
+
+
+def official_info(report: official.OfficialReport) -> str:
+    if report.status in ("passed", "failed"):
+        arts = ", ".join(f"{a['name']} ({a['version']})" for a in report.artefacts)
+        return (f"Official validation — scenario '{report.scenario}': {report.status.upper()} "
+                f"({len(report.errors)} errors, {len(report.warnings)} warnings) using {arts}.")
+    return f"Official validation {report.status}: {report.note or 'no official artefact applies'}"
 
 
 def iter_profiles() -> Iterable[dict[str, str]]:

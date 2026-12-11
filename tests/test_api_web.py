@@ -27,7 +27,9 @@ def test_validate_json_body(client):
     r = client.post("/api/v1/validate", json={"xml": FACTURX_BROKEN, "profile": "auto"})
     assert r.status_code == 200
     body = r.json()
-    assert body["status"] == "FAIL" and len(body["errors"]) == 2 and [w["rule_id"] for w in body["warnings"]] == ["IBAN-MOD97"]
+    assert body["status"] == "FAIL" and [e["rule_id"] for e in body["errors"]] == ["BR-CO-15"]
+    assert sorted(w["rule_id"] for w in body["warnings"]) == ["FX-BT10-01", "IBAN-MOD97"]
+    assert body["official_validation"]["status"] == "failed" and body["verdict_source"].startswith("official XSD + Schematron")
     assert r.headers["cache-control"] == "no-store"
 
 
@@ -194,7 +196,7 @@ def test_fonts_self_hosted_with_licenses(client):
 def test_home_ssr_sandbox_and_copy_budget(client):
     html = client.get("/").text
     assert "Validate EU" in html and "SYNTHETIC EXAMPLE" in html
-    assert "XRechnung · Pass" in html and "Factur-X · 2 Errors" in html and "KSeF · NIP Fail" in html
+    assert "XRechnung · Pass" in html and "Factur-X · 1 Error" in html and "KSeF · NIP Fail" in html
     assert 'stroke-dashoffset="0.0"' in html  # SSR gauge state for the PASS scenario
     h1 = re.search(r"<h1>(.*?)</h1>", html, re.S).group(1)
     words = re.sub(r"<[^>]+>", " ", h1).split()
@@ -329,6 +331,7 @@ def test_public_beta_banner_renders(client, path):
     assert banner, "Public Beta banner missing"
     text = " ".join(re.sub(r"<[^>]+>", " ", banner.group(1)).split())
     assert text.startswith("Public Beta")
-    assert "Structural pre-check only while official XSD &amp; Schematron validation is in progress." in text
+    # T-029: banner stays (Public Beta until field re-benchmark passes); its first sentence now matches the shipped engine.
+    assert "Official XSD &amp; Schematron engine in field QA." in text
     assert "Verify e-invoices independently before regulatory submission." in text
     assert "beta-tag" in banner.group(1)

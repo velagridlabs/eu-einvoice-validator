@@ -15,7 +15,7 @@
   </ul>
   {% else %}
   <ul class="pass-grid" aria-label="Rules passed">
-    {% for rid in pass_pref if rid in result.passed_rules %}{% if loop.index <= 9 %}
+    {% for rid in pass_pref if rid in result.passed_rules %}{% if loop.index <= 6 %}
     <li><a class="pass-chip mono" href="/rules/{{ rid }}">{{ rid }}</a></li>
     {% endif %}{% endfor %}
   </ul>
@@ -126,7 +126,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
   <div class="container">
     <div class="section-head">
       <h2>Four rule clusters, one engine</h2>
-      <p class="section-sub">{{ rule_count }} deterministic checks, each with a fix-it page.</p>
+      <p class="section-sub">{{ rule_count }} checks, each with a fix-it page.</p>
     </div>
     <div class="cluster-grid">
       <article class="cluster card c-structure">
@@ -190,7 +190,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
   <div class="container api-grid">
     <div class="api-copy">
       <h2>Same engine, one POST away</h2>
-      <p class="section-sub">Call it from CI, ERP exports or checkout webhooks.</p>
+      <p class="section-sub">Call it from CI or checkout webhooks.</p>
       <ul class="endpoint-list mono">
         <li><span class="verb verb-post">POST</span>/api/v1/validate</li>
         <li><span class="verb verb-post">POST</span>/api/v1/validate-pdf</li>
@@ -233,7 +233,6 @@ print(report[<span class="t-str">"status"</span>], report[<span class="t-str">"s
     <div class="compare-col">
       <div class="section-head section-head-left">
         <h2>Lighter than a legacy gateway</h2>
-        <p class="section-sub">Validate before you transmit. Keep your ERP and channel.</p>
       </div>
       <div class="table-wrap card">
         <table class="compare-table">

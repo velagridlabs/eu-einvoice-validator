@@ -153,7 +153,7 @@ MANDATES: dict[str, Mandate] = {
             formats=(
                 FormatSpec("FA(3)", "KSeF XML", "Schema required for the 2026 mandate. Validated here against the official FA(3) XSD, plus NIP, VAT, line and total arithmetic."),
                 FormatSpec("FA(2)", "KSeF XML", "Previous schema; validated here against the official FA(2) XSD, plus NIP, VAT, line and total arithmetic."),
-                FormatSpec("Offline / QR", "PDF visualisation", "Paper copies carry KSeF verification QR codes."),
+                FormatSpec("Offline / QR", "PDF visualisation", "Paper copies carry KSeF verification QR codes. Not checked here.", validated=False),
             ),
             rule_ids=("KSEF-HDR-01", "KSEF-NIP-01", "KSEF-NIP-02", "KSEF-FA-01", "KSEF-VAT-01", "KSEF-LINE-01", "KSEF-SUM-01"),
             profile="ksef",

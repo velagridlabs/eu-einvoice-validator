@@ -86,6 +86,12 @@ def dated(slug: str) -> list[tuple[date | None, str]]:
     return [(m.when, m.title) for m in MANDATES[slug].milestones]
 
 
+def test_formats_without_a_check_are_not_badged_as_validated():
+    """No rule reads KSeF QR codes or TicketBAI, so neither may show "Validated here"."""
+    unchecked = {(slug, f.name) for slug, m in MANDATES.items() for f in m.formats if not f.validated}
+    assert unchecked == {("poland-ksef", "Offline / QR"), ("spain-verifactu", "TicketBAI")}
+
+
 def test_spain_dates():
     """RD 238/2026 final provision 4, Orden HAC/1028/2026, RDL 43/2026 (checked 12 Dec 2026)."""
     assert dated("spain-verifactu") == [

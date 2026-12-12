@@ -103,7 +103,8 @@
 - Security headers on every response: `nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`.
 - **XML safety:** `defusedxml` with `forbid_dtd=True, forbid_entities=True, forbid_external=True`;
-  XML ≤ 5 MiB / 300k tags (413), DOCTYPE/ENTITY → 400, malformed → 422 — all structured JSON, never 500.
+  XML ≤ 4 MiB / 100,000 tags / 2,500 lines (413), over the engine budget → 413, DOCTYPE/ENTITY → 400, malformed → 422, at capacity → 503
+  `SRV-BUSY-01` — all structured JSON, never 500.
 - **Money:** `decimal.Decimal` end-to-end, `ROUND_HALF_UP` to 2 places; exact document totals, `BR-S-09` < 1.00, line math ±0.01.
 
 ## 8. Honesty rules

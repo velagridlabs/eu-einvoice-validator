@@ -18,8 +18,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    # Saxon (GraalVM native image) sizes its heap from the cgroup limit: measured peak 465 MiB under an 8-client
-    # corpus soak at 512m with swap off; 384m without swap is OOM-killed under the same load (T-029).
+    # Input limits, the engine worker's heap cap and admission control keep the peak below this: README "Memory & CPU
+    # limits" has the measurements (T-052).
     mem_limit: 512m
     memswap_limit: 512m
     security_opt:

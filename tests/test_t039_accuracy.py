@@ -37,7 +37,7 @@ def test_checksum_and_line_rules_are_warnings(rule_id):
     assert RULES_BY_ID[rule_id].severity == "warning"
 
 
-@pytest.mark.parametrize("rule_id", ["IBAN-FMT-01", "VF-HASH-02", "PDF-XML-02", "BR-CO-15", "BR-CO-16", "BR-S-09", "ES-SUM-01"])
+@pytest.mark.parametrize("rule_id", ["VF-HASH-02", "PDF-XML-02", "BR-CO-15", "BR-CO-16", "BR-S-09", "ES-SUM-01"])
 def test_new_and_arithmetic_rules_are_errors(rule_id):
     assert RULES_BY_ID[rule_id].severity == "error"
 
@@ -118,7 +118,8 @@ def test_sepa_credit_transfer_with_non_iban_text_is_flagged():
     BIS3_Invoice_positive.XML carries '1234567891234' with code 58 and is officially valid)."""
     r = run(XRECHNUNG_VALID.replace("DE89370400440532013000", "1234567890"))
     assert r["valid"] is True and {"IBAN-FMT-01", "BR-DE-19"} <= set(ids(r, "warnings"))
-    assert RULES_BY_ID["IBAN-FMT-01"].severity == "error"  # still an error without an official layer (pre-check)
+    # T-052: the catalog says what the user gets — a warning, like IBAN-MOD97 / VAT-FMT-01 / BIC-FMT-01.
+    assert {RULES_BY_ID[r].severity for r in ("IBAN-FMT-01", "IBAN-MOD97", "VAT-FMT-01", "BIC-FMT-01")} == {"warning"}
 
 
 def test_cii_sepa_iban_garbage_is_flagged():
@@ -380,8 +381,9 @@ def test_verifactu_chained_record_uses_previous_hash():
 
 
 def test_limits_stay_below_the_6mb_proxy_cap():
-    assert MAX_XML_BYTES == MAX_EMBEDDED_XML_BYTES == MAX_PDF_BYTES == 5 * 1024 * 1024
-    assert MAX_XML_BYTES < MAX_REQUEST_BODY_BYTES < PROXY_BODY_CAP_BYTES == 6_000_000
+    # T-052: XML is capped at 4 MiB (memory-safe in 512 MiB); PDFs stay at 5 MiB, their XML at the XML cap.
+    assert MAX_XML_BYTES == MAX_EMBEDDED_XML_BYTES == 4 * 1024 * 1024 and MAX_PDF_BYTES == 5 * 1024 * 1024
+    assert MAX_XML_BYTES < MAX_PDF_BYTES < MAX_REQUEST_BODY_BYTES < PROXY_BODY_CAP_BYTES == 6_000_000
 
 
 def test_valid_3mb_invoice_with_attachment_is_accepted(client):
@@ -398,7 +400,7 @@ def test_valid_3mb_invoice_with_attachment_is_accepted(client):
         assert r.status_code == 200 and r.json()["valid"] is True
 
 
-def test_over_5mb_xml_is_413(client):
+def test_over_4mib_xml_is_413(client):
     r = client.post("/api/v1/validate", content=b"<x>" + b"a" * MAX_XML_BYTES + b"</x>", headers={"Content-Type": "application/xml"})
     assert r.status_code == 413 and r.json()["errors"][0]["rule_id"] == "XML-SIZE-01"
 

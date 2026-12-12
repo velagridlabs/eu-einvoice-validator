@@ -6,7 +6,7 @@ Bundle: ``app/schemas/`` (pinned, hashed in ``SCHEMA_MANIFEST.json``; rebuild wi
   relative path (enforced by a test), the schema parser has ``no_network=True`` and a resolver that refuses any
   non-bundle URL, and ``xsi:schemaLocation`` hints inside invoices are never followed.
 * **Schematron** — the officially compiled SchXslt XSLT 2.0 stylesheets (CEN EN 16931 1.3.16, XRechnung 3.0.2
-  Schematron 2.6.0) run in-process by Saxon-HE (``saxonche``). Saxon receives a re-serialised copy of a tree that
+  Schematron 2.6.0) are run by Saxon-HE (``saxonche``). Saxon receives a re-serialised copy of a tree that
   defusedxml *and* a hardened lxml parser already accepted, so it never sees a DTD, an entity or an XInclude.
 * **Scenario selection** mirrors the KoSIT Validator: the bundled ``scenarios.xml`` is read at start-up, its
   ``<match>`` XPath picks the scenario, and its ``customLevel`` severity overrides are applied. UBL / CII documents
@@ -21,8 +21,10 @@ the artefact that raised it, an XPath and, where the node exists in the uploaded
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -323,8 +325,8 @@ def _xsd_xpath(path: str | None, root: etree._Element | None = None) -> str | No
 
 
 class OfficialEngine:
-    """Process-wide singleton. Compiles lazily, then serialises validation behind one lock (Saxon + libxml2
-    schema objects are not safe for concurrent use; one validation takes ~5-30 ms)."""
+    """The engine itself; in production it lives in the worker process (app.engine_worker). Compiles lazily, then
+    serialises validation behind one lock (Saxon and libxml2 schema objects are not safe for concurrent use)."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -351,14 +353,9 @@ class OfficialEngine:
 
                 self._saxon = PySaxonProcessor(license=False)
                 self._xslt = self._saxon.new_xslt30_processor()
-                self._scenarios = load_kosit_scenarios()
+                self.load_catalogue()
                 for art in self._all_schematrons():
                     self._sheet(art.location)
-                    rules = parse_catalogue(SCHEMAS_DIR / art.location, art)
-                    self._artefact_ids[art.location] = frozenset(rules)
-                    for rid, meta in rules.items():
-                        self._catalogue.setdefault(rid, meta)
-                        self._rule_sources.setdefault(rid, []).append(meta)
                 for loc in self._all_xsd_locations():
                     self._schema(loc)
             except Exception as exc:  # pragma: no cover - exercised only when the bundle or saxonche is broken
@@ -369,6 +366,19 @@ class OfficialEngine:
             if self._error is None:
                 log.info("official engine loaded in %.0f ms (%d XSD, %d Schematron)", self.load_ms, len(self._xsd), len(self._sheets))
             return self._error is None
+
+    def load_catalogue(self) -> None:
+        """Scenarios and rule texts only: plain file parsing, no Saxon and no compiled schemas."""
+        with self._lock:
+            if self._catalogue:
+                return
+            self._scenarios = load_kosit_scenarios()
+            for art in self._all_schematrons():
+                rules = parse_catalogue(SCHEMAS_DIR / art.location, art)
+                self._artefact_ids[art.location] = frozenset(rules)
+                for rid, meta in rules.items():
+                    self._rule_sources.setdefault(rid, []).append(meta)
+                    self._catalogue.setdefault(rid, meta)
 
     @property
     def available(self) -> bool:
@@ -410,8 +420,14 @@ class OfficialEngine:
             self._sheets[location] = sheet
         return sheet
 
+    def isolation(self) -> dict[str, Any]:
+        return {"mode": "thread"}
+
+    def close(self) -> None:
+        """Nothing to end: this engine lives and dies with its process."""
+
     def catalogue(self) -> dict[str, dict[str, str]]:
-        self.load()
+        self.load_catalogue()
         return self._catalogue
 
     def rule_ids(self) -> frozenset[str]:
@@ -419,7 +435,7 @@ class OfficialEngine:
 
     def rule_detail(self, rule_id: str) -> dict[str, Any] | None:
         """Every bundled Schematron artefact that defines `rule_id`, with its assertion text and flag."""
-        self.load()
+        self.load_catalogue()
         sources = self._rule_sources.get(rule_id)
         if not sources:
             return None
@@ -432,8 +448,7 @@ class OfficialEngine:
         }
 
     # ---------------------------------------------------------------- scenario selection
-    def _match_kosit(self, xml_text: str) -> Scenario | None:
-        node = self._saxon.parse_xml(xml_text=xml_text)
+    def _match_kosit(self, node: Any) -> Scenario | None:
         for sc in self._scenarios:
             xp = self._saxon.new_xpath_processor()
             for prefix, uri in sc.namespaces:
@@ -444,6 +459,25 @@ class OfficialEngine:
         return None
 
     # ---------------------------------------------------------------- validation
+    def validate_raw(self, raw: bytes, family: str) -> OfficialReport:
+        """Parse and validate a document that already passed defusedxml. Never raises for bad input."""
+        if not self.available:
+            return OfficialReport("unavailable", note=f"Official engine unavailable: {self.error}")
+        try:
+            root = parse_document(raw)
+        except (etree.XMLSyntaxError, OfficialEngineError, ValueError) as exc:
+            message = " ".join(str(exc).split())[:300]
+            issue = _issue("XSD-01", "error", "Structure violates the official schema",
+                           f"libxml2 refused the document before schema validation: {message}",
+                           source="xsd:libxml2", xpath=None, line=None, url="/rules/XSD-01")
+            return OfficialReport("failed", scenario="libxml2 parse", issues=[issue], xsd_valid=False,
+                                  note="The schema engine could not parse the document within its safety limits.")
+        try:
+            return self.validate(root, family)
+        except Exception as exc:  # pragma: no cover - defensive: never 500, fall back to the pre-check
+            log.exception("official engine failed on a parseable document")
+            return OfficialReport("unavailable", note=f"Official engine error ({type(exc).__name__}); verdict from the pre-check only.")
+
     def validate(self, root: etree._Element, family: str) -> OfficialReport:
         started = time.perf_counter()
         if not self.load():
@@ -454,16 +488,19 @@ class OfficialEngine:
         return report
 
     def _validate(self, root: etree._Element, family: str) -> OfficialReport:
+        xdm = None
         if family in ("ubl", "cii"):
+            # One Saxon tree per document, shared by scenario matching and every Schematron (T-052: was one per step).
             serialized = etree.tostring(root, encoding="unicode")
-            scenario = self._match_kosit(serialized) or fallback_scenario(root)
+            xdm = self._saxon.parse_xml(xml_text=serialized)
+            del serialized
+            scenario = self._match_kosit(xdm) or fallback_scenario(root)
             node = root
         else:
             found = national_scenario(root)
             if found is None:
                 return OfficialReport("not_applicable", note="No bundled official schema covers this root element.")
             scenario, node = found
-            serialized = None
         if scenario is None:
             return OfficialReport("not_applicable", note="No official scenario matches this document.")
 
@@ -477,7 +514,7 @@ class OfficialEngine:
             for art in scenario.schematrons:
                 report.artefacts.append(art.to_dict())
                 evaluated |= self._artefact_ids.get(art.location, frozenset())
-                self._run_schematron(art, serialized, root, levels, report)
+                self._run_schematron(art, xdm, root, levels, report)
             report.schematron_run = True
         elif scenario.schematrons:
             report.artefacts.extend(a.to_dict() for a in scenario.schematrons)
@@ -515,32 +552,34 @@ class OfficialEngine:
                                         xpath=_xsd_xpath(err.path, target), line=err.line or None, url=f"/rules/{rid}"))
         return not any(i["severity"] == "error" for i in report.issues if i["source"].startswith("xsd:"))
 
-    def _run_schematron(self, art: Artefact, serialized: str, root: etree._Element, levels: dict[str, str],
+    def _run_schematron(self, art: Artefact, xdm: Any, root: etree._Element, levels: dict[str, str],
                         report: OfficialReport) -> None:
         sheet = self._sheet(art.location)
-        node = self._saxon.parse_xml(xml_text=serialized)
-        svrl = sheet.transform_to_string(xdm_node=node)
+        svrl = sheet.transform_to_string(xdm_node=xdm)
         if svrl is None:
             raise OfficialEngineError(f"{art.name} produced no SVRL")
         data = svrl.encode("utf-8")
-        if data.startswith(b"<?xml"):
-            data = data.split(b"?>", 1)[1]
-        out = etree.fromstring(data, document_parser())
-        count = 0
-        for fa in out.iter(f"{{{NS_SVRL}}}failed-assert", f"{{{NS_SVRL}}}successful-report"):
+        del svrl
+        # Streamed, not parsed into a tree: an invoice that breaks rules on every line yields 10-20 MB of SVRL (T-052).
+        # Errors and warnings are capped separately, so a repeated warning can never hide a later error.
+        kept = {"error": 0, "warning": 0}
+        for _event, fa in etree.iterparse(io.BytesIO(data), events=("end",), tag=SVRL_FINDINGS, resolve_entities=False,
+                                          no_network=True, load_dtd=False, huge_tree=False):
             rid = fa.get("id") or "SCH"
             flag = (fa.get("flag") or fa.get("role") or "error").lower()
             level = levels.get(rid, {"fatal": "error", "error": "error", "warning": "warning"}.get(flag, "information"))
-            if level not in ("error", "warning"):
-                continue
-            count += 1
-            if count > MAX_ISSUES_PER_ARTEFACT:
+            if kept.get(level, MAX_ISSUES_PER_ARTEFACT) < MAX_ISSUES_PER_ARTEFACT:
+                kept[level] += 1
+                text = " ".join("".join(fa.itertext()).split())
+                xpath, line = resolve_location(root, fa.get("location") or "")
+                bt = ", ".join(dict.fromkeys(BT_RE.findall(text))) or "—"
+                report.issues.append(_issue(rid, level, _title(text, rid), text, source=f"schematron:{art.version}",
+                                            xpath=xpath, line=line, bt=bt, flag=flag))
+            if kept["error"] >= MAX_ISSUES_PER_ARTEFACT:
                 break
-            text = " ".join("".join(fa.itertext()).split())
-            xpath, line = resolve_location(root, fa.get("location") or "")
-            bt = ", ".join(dict.fromkeys(BT_RE.findall(text))) or "—"
-            report.issues.append(_issue(rid, level, _title(text, rid), text, source=f"schematron:{art.version}",
-                                        xpath=xpath, line=line, bt=bt, flag=flag))
+            fa.clear()
+            while fa.getprevious() is not None:
+                del fa.getparent()[0]
 
 
 def _title(text: str, rid: str) -> str:
@@ -548,6 +587,7 @@ def _title(text: str, rid: str) -> str:
     return (clean[:117] + "…") if len(clean) > 120 else (clean or rid)
 
 
+SVRL_FINDINGS = (f"{{{NS_SVRL}}}failed-assert", f"{{{NS_SVRL}}}successful-report")
 SVRL_ASSERT = re.compile(r"<svrl:failed-assert\b([^>]*)>.*?<svrl:text>(.*?)</svrl:text>", re.S)
 ATTR = re.compile(r'(\w+)="([^"]*)"')
 
@@ -611,8 +651,19 @@ def bundle_intact() -> bool:
     return not verify_bundle()
 
 
-_ENGINE = OfficialEngine()
+_engine: Any = None
+_engine_lock = threading.Lock()
 
 
-def get_engine() -> OfficialEngine:
-    return _ENGINE
+def get_engine() -> Any:
+    """Process-wide engine: a worker process by default, in-process with OFFICIAL_ENGINE_ISOLATION=thread."""
+    global _engine
+    with _engine_lock:
+        if _engine is None:
+            if (os.getenv("OFFICIAL_ENGINE_ISOLATION") or "process").strip().lower() == "thread":
+                _engine = OfficialEngine()
+            else:
+                from app.engine_worker import WorkerEngine
+
+                _engine = WorkerEngine()
+        return _engine

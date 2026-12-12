@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import re
 import threading
 import time
@@ -33,9 +32,18 @@ from xml.etree.ElementTree import Element, ParseError
 
 import defusedxml.ElementTree as SafeET
 from defusedxml import DefusedXmlException
-from lxml import etree as LET
 
 from app import official
+from app.engine_worker import EngineBudgetExceeded
+from app.limits import (
+    ENGINE_HEAP_MB,
+    ENGINE_TIMEOUT_S,
+    MAX_INVOICE_LINES,
+    MAX_XML_BYTES,
+    MAX_XML_TAGS,
+    VALIDATION_CONCURRENCY,
+    human_bytes,
+)
 
 from app.identifiers import (
     VAT_PREFIXES,
@@ -51,10 +59,10 @@ from app.rules import RULES_BY_ID
 
 log = logging.getLogger(__name__)
 
-# 5 MiB of XML (real XRechnung/CEN examples with embedded attachments reach 3.3 MB) stays below the 6 MB
-# reverse-proxy cap with room for JSON/multipart framing. The tag guard bounds parse memory (~27 MB worst case).
-MAX_XML_BYTES = 5 * 1024 * 1024
-MAX_XML_TAGS = 300_000
+# Size guards (bytes, markup tags, invoice lines) live in app.limits; see there for the 512 MiB measurements.
+# Invoice-line start tags of every supported syntax, with or without a namespace prefix.
+LINE_START_RE = re.compile(
+    rb"<(?:[A-Za-z_][\w.-]*:)?(?:InvoiceLine|CreditNoteLine|IncludedSupplyChainTradeLineItem|FaWiersz)[\s/>]")
 TOLERANCE = Decimal("0.01")
 EXACT = Decimal("0")
 CENT = Decimal("0.01")
@@ -334,13 +342,27 @@ def payload_bytes(data: bytes | str) -> bytes:
     return raw.lstrip(b"\xef\xbb\xbf").lstrip()
 
 
-def parse_xml(data: bytes | str) -> Element:
-    raw = data.encode("utf-8") if isinstance(data, str) else data
+def check_size(raw: bytes) -> None:
+    """Pre-parse memory guards: byte size, markup tags and invoice lines, counted on the raw bytes (no tree built)."""
     if len(raw) > MAX_XML_BYTES:
-        raise DocumentRejected(413, "XML-SIZE-01", f"XML is {len(raw):,} bytes; the limit is {MAX_XML_BYTES:,} bytes (5 MB).")
+        raise DocumentRejected(413, "XML-SIZE-01", f"XML is {len(raw):,} bytes; the limit is {MAX_XML_BYTES:,} bytes "
+                                                   f"({human_bytes(MAX_XML_BYTES)}).")
     tags = raw.count(b"<")
     if tags > MAX_XML_TAGS:
-        raise DocumentRejected(413, "XML-SIZE-01", f"XML has {tags:,} markup tags; the limit is {MAX_XML_TAGS:,} (parse-memory guard).")
+        raise DocumentRejected(413, "XML-SIZE-01", f"XML has {tags:,} markup tags; the limit is {MAX_XML_TAGS:,} "
+                                                   "(validation-memory guard).")
+    lines = 0
+    for lines, _match in enumerate(LINE_START_RE.finditer(raw), 1):
+        if lines > MAX_INVOICE_LINES:
+            break
+    if lines > MAX_INVOICE_LINES:
+        raise DocumentRejected(413, "XML-SIZE-02", f"The invoice has more than {MAX_INVOICE_LINES:,} lines; the limit "
+                                                   f"is {MAX_INVOICE_LINES:,} lines per document (validation-memory guard).")
+
+
+def parse_xml(data: bytes | str) -> Element:
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    check_size(raw)
     raw = raw.lstrip(b"\xef\xbb\xbf").lstrip()
     if not raw:
         raise DocumentRejected(422, "XML-WF-01", "The XML payload is empty.")
@@ -616,9 +638,9 @@ def extract_cii(root: Element) -> dict[str, Any]:
 def check_iban_bic(ctx: Ctx, iban: str | None, bic: str | None, iban_path: str, bic_path: str,
                    *, iban_required: str | None = None, iban_element: bool = False) -> None:
     """IBAN/BIC checks. Checksum failures are warnings (IBAN-MOD97, BIC-FMT-01): official validators do not run
-    them and test suites use placeholders. A value that is not an IBAN at all is an error (IBAN-FMT-01) when
-    `iban_required` names the reason the account must be an IBAN (SEPA credit transfer), and a warning when the
-    element is merely named IBAN (`iban_element`: CII IBANID, Facturae IBAN) without a SEPA requirement."""
+    them and test suites use placeholders. A value that is not an IBAN at all is IBAN-FMT-01 (also a warning, as
+    XRechnung's BR-DE-19) when `iban_required` names the reason the account must be an IBAN (SEPA credit transfer),
+    and IBAN-MOD97 when the element is merely named IBAN (`iban_element`: CII IBANID, Facturae IBAN)."""
     if iban:
         compact = re.sub(r"\s", "", iban).upper()
         if IBAN_SHAPE_RE.fullmatch(compact):
@@ -1136,8 +1158,8 @@ def _ubl_profile(inv: dict[str, Any]) -> tuple[str, str]:
 
 
 # The official engine serialises Saxon / libxml2 schema runs anyway, so letting more documents than this be parsed at
-# once only holds extra 5 MiB trees in memory while they queue. Bounding it keeps peak RSS predictable in 512 MiB.
-VALIDATION_SLOTS = threading.BoundedSemaphore(max(1, min(int(os.getenv("VALIDATION_CONCURRENCY") or 2), 16)))
+# once only holds extra trees in memory while they queue. Bounding it keeps peak RSS predictable in 512 MiB.
+VALIDATION_SLOTS = threading.BoundedSemaphore(VALIDATION_CONCURRENCY)
 
 
 def validate_document(data: bytes | str, profile: str = "auto", *,
@@ -1145,9 +1167,28 @@ def validate_document(data: bytes | str, profile: str = "auto", *,
     """Validate an XML payload. Returns (http_status, result). Never raises for bad input.
 
     `hybrid_pdf_issues` is set (possibly empty) when the XML came out of a Factur-X / ZUGFeRD PDF: packaging defects
-    found by the extractor are reported, and a non-CII payload is flagged (hybrids must embed UN/CEFACT CII)."""
+    found by the extractor are reported, and a non-CII payload is flagged (hybrids must embed UN/CEFACT CII).
+
+    The size guards run before a validation slot is taken, so an oversized document is refused in milliseconds even
+    while other documents are being validated."""
+    started = time.perf_counter()
+    try:
+        check_size(data.encode("utf-8") if isinstance(data, str) else data)
+    except DocumentRejected as exc:
+        return exc.status_code, rejected_result(exc, started)
     with VALIDATION_SLOTS:
         return _validate_document(data, profile, hybrid_pdf_issues)
+
+
+def busy_result(message: str, started: float | None = None) -> dict[str, Any]:
+    """Structured 503 body (SRV-BUSY-01): same shape as a report, nothing was validated."""
+    started = started if started is not None else time.perf_counter()
+    result = _base_result(started)
+    result["errors"] = [{"rule_id": "SRV-BUSY-01", "severity": "error", "title": "Service at capacity", "message": message,
+                         "bt": "—", "location": None, "expected": None, "actual": None, "url": None}]
+    result["summary"] = "Not validated: the service is at capacity (SRV-BUSY-01)"
+    result["detail"] = message
+    return _finish(result, started)
 
 
 def _validate_document(data: bytes | str, profile: str,
@@ -1251,24 +1292,19 @@ HARD_ERRORS = frozenset({"FMT-DATE-01", "FMT-DEC-01", "PDF-XML-02", "PROFILE-01"
 ADVISORY_NOTE = " (VelaGrid advisory: not an official EN 16931 / XRechnung rule, so it does not fail the invoice.)"
 
 
+BUDGET_TEXT = {
+    "memory": f"needed more than the {ENGINE_HEAP_MB} MiB of memory",
+    "time": f"needed more than the {ENGINE_TIMEOUT_S:g} seconds",
+}
+
+
 def run_official(raw: bytes, family: str) -> official.OfficialReport:
-    engine = official.get_engine()
-    if not engine.available:
-        return official.OfficialReport("unavailable", note=f"Official engine unavailable: {engine.error}")
     try:
-        lroot = official.parse_document(raw)
-    except (LET.XMLSyntaxError, official.OfficialEngineError, ValueError) as exc:
-        message = " ".join(str(exc).split())[:300]
-        issue = official._issue("XSD-01", "error", "Structure violates the official schema",
-                                f"libxml2 refused the document before schema validation: {message}",
-                                source="xsd:libxml2", xpath=None, line=None, url="/rules/XSD-01")
-        return official.OfficialReport("failed", scenario="libxml2 parse", issues=[issue], xsd_valid=False,
-                                       note="The schema engine could not parse the document within its safety limits.")
-    try:
-        return engine.validate(lroot, family)
-    except Exception as exc:  # pragma: no cover - defensive: never 500 on engine trouble, fall back to the pre-check
-        log.exception("official engine failed on a parseable document")
-        return official.OfficialReport("unavailable", note=f"Official engine error ({type(exc).__name__}); verdict from the pre-check only.")
+        return official.get_engine().validate_raw(raw, family)
+    except EngineBudgetExceeded as exc:
+        raise DocumentRejected(413, "XML-SIZE-03", f"Official validation of this document {BUDGET_TEXT[exc.kind]} one "
+                               "document may use, so there is no verdict. Split the invoice, or fix errors that repeat "
+                               "on every line first.") from None
 
 
 def merge_official(ctx: Ctx, report: official.OfficialReport, family: str) -> tuple[list[dict[str, Any]], int]:

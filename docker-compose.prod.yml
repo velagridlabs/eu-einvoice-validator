@@ -3,6 +3,9 @@
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 services:
   einvoice:
+    # T-052: hel1 has 2 vCPUs shared with neighbour sites; cap the validator at one core (the base file caps RAM at
+    # 512m). One document is validated at a time, so one core costs little throughput (a 2,500-line invoice: ~0.8 s).
+    cpus: "1.0"
     environment:
       PUBLIC_BASE_URL: https://einvoice.velagridlabs.com
       TRUST_PROXY_HEADERS: "true"

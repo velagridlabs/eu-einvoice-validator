@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Stripe &amp; WooCommerce webhooks to XRechnung / Factur-X — EuroInvoice Shield{% endblock %}
-{% block description %}Signed Stripe invoice.finalized and WooCommerce order webhooks become EN 16931 XML (XRechnung 3.0 UBL or Factur-X CII), validated with the official XSD + Schematron, with a stored compliance receipt.{% endblock %}
+{% block description %}Self-hosted bridge: signed Stripe invoice.finalized and WooCommerce order webhooks become EN 16931 XML (XRechnung 3.0 UBL or Factur-X CII), validated with the official CEN / XRechnung XSD + Schematron. Dry run in the browser.{% endblock %}
 {% block body_class %}page-webhooks{% endblock %}
 {% block content %}
 <section class="rule-hero">
@@ -8,6 +8,7 @@
     <nav class="crumbs mono" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><span>Integrations</span><span>/</span><span aria-current="page">Webhooks</span></nav>
     <h1 class="rule-title">Stripe &amp; WooCommerce <span class="nowrap">→ EN 16931 XML</span></h1>
     <p class="lede">Signed webhooks in, XRechnung or Factur-X out, checked against the official artefacts before you send.</p>
+    {% if not bridge_live %}<p class="wh-availability" role="note"><strong>Self-hosted for now.</strong> Live webhooks are not enabled on this hosted server: they answer <span class="mono">503 not configured</span> until a webhook secret is set. Self-host with your own secrets, or join the hosted waitlist. The dry run below works here.</p>{% endif %}
   </div>
 </section>
 
@@ -141,8 +142,8 @@ curl -X POST {{ base_url }}/api/v1/webhooks/woocommerce?format=facturx-cii \
       <div class="related card">
         <h3>Endpoints</h3>
         <ul class="wh-endpoints mono">
-          <li><span class="verb verb-post">POST</span>/api/v1/webhooks/stripe</li>
-          <li><span class="verb verb-post">POST</span>/api/v1/webhooks/woocommerce</li>
+          <li><span class="verb verb-post">POST</span>/api/v1/webhooks/stripe{% if status.stripe != 'configured' %} <span class="ep-tag">self-hosted</span>{% endif %}</li>
+          <li><span class="verb verb-post">POST</span>/api/v1/webhooks/woocommerce{% if status.woocommerce != 'configured' %} <span class="ep-tag">self-hosted</span>{% endif %}</li>
           <li><span class="verb verb-post">POST</span>/api/v1/webhooks/dry-run</li>
           <li><span class="verb">GET</span>/api/v1/webhooks/receipts/{id}</li>
           <li><span class="verb">GET</span>/api/v1/webhooks/artifacts/{id}</li>

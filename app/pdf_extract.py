@@ -2,15 +2,17 @@
 
 Defense in depth — every limit fails closed with a structured `PdfRejected` (HTTP status + rule ID):
 
-* PDF payload ≤ 5 MB (413), `%PDF-` magic header within the first 1 KiB (422).
-* Embedded XML ≤ 5 MB (the same cap as a raw XML upload).
+* PDF payload ≤ 5 MiB (413), `%PDF-` magic header within the first 1 KiB (422).
+* Embedded XML ≤ 4 MiB (the same cap as a raw XML upload; tag and line guards then apply in the validator).
 * Encrypted, corrupt or attachment-less PDFs → 422 with a precise diagnostic.
 * At most 20 file specifications are inspected (`/Names/EmbeddedFiles` name tree + catalog `/AF`).
 * Only the chosen attachment is decoded, by our own bounded inflater (never pypdf's 75 MB default):
-  extracted XML ≤ 5 MB hard cap, and ≤ max(256 KiB, 25 × PDF size) — a compression-bomb ratio guard (413).
+  extracted XML ≤ 4 MiB hard cap, and ≤ max(256 KiB, 25 × PDF size) — a compression-bomb ratio guard (413).
 * pypdf's own internal limits are tightened for the duration of the parse (`apply_configuration`).
 * Parsing runs in a short-lived forkserver child process with a wall-clock timeout and an address-space
-  rlimit, so a pathological PDF can neither hang the event loop nor exhaust the web worker's memory.
+  rlimit, so a pathological PDF can neither hang the event loop nor exhaust the web worker's memory. The child
+  raises its own OOM score, so if the container ever hits its memory limit the kernel kills the extractor (→ 422)
+  rather than the web worker. At most two extractions run at once.
 
 The extracted bytes are *not* parsed here: callers hand them to `validator.validate_document`, which applies
 the defusedxml policy (`forbid_dtd`, `forbid_entities`, `forbid_external`). An XXE payload hidden inside a PDF
@@ -29,18 +31,19 @@ import zlib
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from app.limits import MAX_PDF_BYTES, MAX_XML_BYTES, human_bytes
+
 log = logging.getLogger(__name__)
 
-MAX_PDF_BYTES = 5 * 1024 * 1024
-MAX_EMBEDDED_XML_BYTES = 5 * 1024 * 1024  # same as validator.MAX_XML_BYTES
+MAX_EMBEDDED_XML_BYTES = MAX_XML_BYTES  # same cap as a raw XML upload
 RATIO_FLOOR_BYTES = 256 * 1024
 MAX_EXPANSION_RATIO = 25
 MAX_ATTACHMENTS_INSPECTED = 20
 MAX_NAME_TREE_DEPTH = 8
 MAGIC_SEARCH_BYTES = 1024
 DEFAULT_TIMEOUT_S = 5.0
-DEFAULT_CHILD_MEMORY_MB = 768
-MAX_CONCURRENT_EXTRACTIONS = 4
+DEFAULT_CHILD_MEMORY_MB = 768  # address space (not RSS): pypdf's child stays far below it, see README memory notes
+MAX_CONCURRENT_EXTRACTIONS = 2
 
 # Lower-case → priority (lower wins). Names from Factur-X 1.0, ZUGFeRD 1.x/2.x, Order-X and XRechnung-in-PDF.
 STANDARD_FILENAMES: dict[str, int] = {
@@ -103,7 +106,8 @@ def looks_like_pdf(head: bytes) -> bool:
 
 def check_envelope(data: bytes) -> None:
     if len(data) > MAX_PDF_BYTES:
-        raise PdfRejected(413, "PDF-SIZE-01", f"PDF is {len(data):,} bytes; the limit is {MAX_PDF_BYTES:,} bytes (5 MB).")
+        raise PdfRejected(413, "PDF-SIZE-01", f"PDF is {len(data):,} bytes; the limit is {MAX_PDF_BYTES:,} bytes "
+                                              f"({human_bytes(MAX_PDF_BYTES)}).")
     if not data:
         raise PdfRejected(422, "PDF-FMT-01", "The PDF payload is empty.")
     if not looks_like_pdf(data):
@@ -228,7 +232,8 @@ def _inflate(raw: bytes, limit: int) -> bytes:
 
 
 def _bomb_message(limit: int) -> str:
-    return (f"Embedded XML expands beyond {limit:,} bytes (limit: 5 MB hard cap, or 25× the PDF size above 256 KB). "
+    return (f"Embedded XML expands beyond {limit:,} bytes (limit: {human_bytes(MAX_EMBEDDED_XML_BYTES)} hard cap, "
+            "or 25× the PDF size above 256 KB). "
             "Rejected as a potential decompression bomb.")
 
 
@@ -345,7 +350,18 @@ def extract_embedded_xml(data: bytes) -> PdfExtraction:
 # --------------------------------------------------------------------------- process sandbox
 
 
+def raise_own_oom_score() -> None:
+    """Called in child processes: under memory pressure the kernel ends the child, never the web process.
+    Raising one's own score needs no privilege."""
+    try:
+        with open("/proc/self/oom_score_adj", "w", encoding="ascii") as fh:
+            fh.write("1000")
+    except OSError:
+        pass
+
+
 def _child_main(data: bytes, conn: Any, memory_mb: int) -> None:  # pragma: no cover - runs in a subprocess
+    raise_own_oom_score()
     if memory_mb > 0:
         try:
             import resource
@@ -371,7 +387,7 @@ _ctx_lock = threading.Lock()
 _ctx: Any = None
 
 
-def _mp_context() -> Any:
+def mp_context() -> Any:
     global _ctx
     with _ctx_lock:
         if _ctx is None:
@@ -386,7 +402,7 @@ def _mp_context() -> Any:
 def run_isolated(data: bytes, timeout: float = DEFAULT_TIMEOUT_S, memory_mb: int = DEFAULT_CHILD_MEMORY_MB) -> PdfExtraction:
     """Run extraction in a child process; kill it on timeout. Blocking — call from a worker thread."""
     check_envelope(data)
-    ctx = _mp_context()
+    ctx = mp_context()
     parent, child = ctx.Pipe(duplex=False)
     proc = ctx.Process(target=_child_main, args=(data, child, memory_mb), daemon=True)
     proc.start()

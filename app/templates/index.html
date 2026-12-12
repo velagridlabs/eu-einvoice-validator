@@ -3,7 +3,7 @@
 {% macro diag_list(result) %}
   {% set issues = result.errors + result.warnings %}
   {% set ov = result.official_validation %}
-  {% if ov and ov.scenario %}<p class="official-src mono">{{ ov.scenario }} · {{ ov.status }}{% if ov.bundle_version %} · bundle {{ ov.bundle_version }}{% endif %}</p>{% endif %}
+  {% if ov and ov.scenario %}<p class="official-src mono">{{ ov.scenario }} · Official {{ 'XSD/Schematron' if ov.schematron_run else 'XSD' }} {{ ov.status }} · <strong class="overall overall-{{ result.status | lower }}">Overall {{ result.status }}</strong></p>{% endif %}
   {% if issues %}
   <ul class="diag-list">
     {% for issue in issues %}
@@ -36,7 +36,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
     <div class="hero-copy">
       <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>EN 16931 · 2026 mandates</p>
       <h1>Validate EU <span class="nowrap">e-invoices</span> before they bounce</h1>
-      <p class="lede">Official XSD + Schematron for XRechnung, Factur-X, KSeF, Veri*factu — VAT to the cent.</p>
+      <p class="lede">Official CEN &amp; XRechnung Schematron, KSeF &amp; Veri*factu XSDs — VAT to the cent.</p>
 
       <form class="validator card" id="validator-form" action="/validate" method="post" enctype="multipart/form-data">
         <input type="hidden" name="profile" value="auto">
@@ -66,7 +66,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
           {% for s in scenarios %}
           <a class="chip" href="/?sample={{ s.id }}#validator" data-sample="{{ s.id }}">{{ s.sample.standard }}</a>
           {% endfor %}
-          <span class="sample-note mono">XML or PDF · not stored</span>
+          <span class="sample-note mono">XML ≤4 MiB, PDF ≤5 MiB, not stored</span>
         </div>
       </form>
     </div>
@@ -190,12 +190,12 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
   <div class="container api-grid">
     <div class="api-copy">
       <h2>Same engine, one POST away</h2>
-      <p class="section-sub">Call it from CI or checkout webhooks.</p>
+      <p class="section-sub">Call it from CI.</p>
       <ul class="endpoint-list mono">
         <li><span class="verb verb-post">POST</span>/api/v1/validate</li>
         <li><span class="verb verb-post">POST</span>/api/v1/validate-pdf</li>
         <li><span class="verb verb-post">POST</span>/api/v1/validate/batch</li>
-        <li><span class="verb verb-post">POST</span><a class="endpoint-link" href="/integrations/webhooks">/api/v1/webhooks/{stripe,woocommerce}</a></li>
+        <li><span class="verb verb-post">POST</span><a class="endpoint-link" href="/integrations/webhooks">/api/v1/webhooks/{stripe,<wbr>woocommerce}</a>{% if not bridge_live %}<span class="ep-tag">self-hosted</span>{% endif %}</li>
       </ul>
     </div>
     <div class="playground" data-playground>

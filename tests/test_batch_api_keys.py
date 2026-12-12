@@ -103,7 +103,7 @@ def test_bad_batch_requests_are_structured(client, kwargs, status):
 def test_batch_body_over_5mb_is_413(client):
     big = "<x>" + "a" * (5 * 1024 * 1024) + "</x>"
     r = client.post(URL, json={"invoices": [{"id": "big", "xml": big}]})
-    assert r.status_code == 413 and "5 MB" in r.json()["detail"]
+    assert r.status_code == 413 and "5 MiB" in r.json()["detail"]
 
 
 def test_free_batch_rate_limited(make_client):

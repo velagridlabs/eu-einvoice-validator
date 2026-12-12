@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -34,6 +35,14 @@ from app.bridge_samples import SAMPLES as BRIDGE_SAMPLES, sample_json
 from app.api_keys import bootstrap_key, verify_key
 from app.config import DEFAULT_SALT, Settings, get_settings
 from app.db import Database, TokenBucketRateLimiter, hash_ip
+from app.limits import (
+    MAX_INVOICE_LINES,
+    MAX_XML_TAGS,
+    VALIDATION_INFLIGHT_MAX,
+    VALIDATION_QUEUE_TIMEOUT_S,
+    human_bytes,
+    public_limits,
+)
 from app.mandates import LAST_REVIEWED, MANDATES, get_mandate
 from app.models import LeadRequest
 from app.pdf_extract import MAX_PDF_BYTES, PdfRejected, extract_embedded_xml_isolated, looks_like_pdf
@@ -43,6 +52,7 @@ from app.validator import (
     MAX_XML_BYTES,
     SUPPORTED_PROFILES,
     DocumentRejected,
+    busy_result,
     rejected_result,
     validate_document,
 )
@@ -54,7 +64,7 @@ STATIC_DIR = BASE_DIR / "static"
 # The reverse proxy (deploy/Caddyfile.einvoice) caps bodies at 6 MB = 6,000,000 bytes. Every app cap stays below it so
 # oversized uploads always get the app's structured JSON 413, never a bare proxy error.
 PROXY_BODY_CAP_BYTES = 6_000_000
-# XML (≤ 5 MiB) and PDF (≤ 5 MiB) uploads share one body cap: 5 MiB + room for JSON escaping / multipart framing.
+# XML (≤ 4 MiB) and PDF (≤ 5 MiB) uploads share one body cap: 5 MiB + room for JSON escaping / multipart framing.
 MAX_REQUEST_BODY_BYTES = 5_900_000
 MAX_PDF_REQUEST_BYTES = MAX_REQUEST_BODY_BYTES
 # Batch: the whole JSON body is capped at 5 MB.
@@ -67,6 +77,8 @@ BATCH_PATH = "/api/v1/validate/batch"
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 WEBHOOK_PATHS = ("/api/v1/webhooks/stripe", "/api/v1/webhooks/woocommerce", "/api/v1/webhooks/dry-run",
                  "/integrations/webhooks")
+# POST paths that parse and validate a document (official engine). They share one admission gate (see below).
+VALIDATION_PATHS = frozenset({"/api/v1/validate", "/api/v1/validate-pdf", BATCH_PATH, "/validate", *WEBHOOK_PATHS})
 
 STRICT_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
@@ -82,9 +94,10 @@ XML_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'
 log = logging.getLogger("einvoice")
 
 VERDICT_SCOPE = (
-    "Public Beta. Official EN 16931 / XRechnung XSD + Schematron and official KSeF, Facturae and Veri*factu XSDs run "
-    "offline from a pinned bundle, plus VelaGrid arithmetic and hash checks. Verify independently before regulatory "
-    "submission while field QA of this engine is in progress."
+    "Public Beta. Official CEN EN 16931 and XRechnung XSD + Schematron run for UBL and CII; KSeF FA(2)/FA(3), Facturae "
+    "and Veri*factu get their official XSD plus VelaGrid arithmetic and hash checks; Factur-X / ZUGFeRD get the CII XSD "
+    "and the CEN EN 16931 core rules (not yet the FeRD per-profile Schematron). Everything runs offline from a pinned "
+    "bundle. Verify independently before regulatory submission while field QA of this engine is in progress."
 )
 
 
@@ -101,6 +114,7 @@ def engine_health() -> dict[str, Any]:
         "versions": official.engine_versions(),
         "official_rules": len(engine.rule_ids()) if ok else 0,
         "load_ms": engine.load_ms,
+        "isolation": engine.isolation(),
     }
 
 
@@ -141,13 +155,77 @@ def structured_size_error(path: str = "") -> dict[str, Any]:
     if path in WEBHOOK_PATHS:
         return {"detail": f"Webhook body exceeds {MAX_WEBHOOK_BODY_BYTES:,} bytes (2 MB).", "status": "FAIL", "valid": False}
     if path == BATCH_PATH:
-        message = f"Batch request body exceeds {MAX_BATCH_BODY_BYTES:,} bytes (5 MB). Split it into smaller batches."
+        message = (f"Batch request body exceeds {MAX_BATCH_BODY_BYTES:,} bytes ({human_bytes(MAX_BATCH_BODY_BYTES)}). "
+                   "Split it into smaller batches.")
         return {"valid": False, "status": "FAIL", "summary": message, "detail": message, "errors": [], "results": []}
     if path in PDF_PATHS:
-        return rejected_result(DocumentRejected(413, "PDF-SIZE-01", f"Upload exceeds {MAX_PDF_REQUEST_BYTES:,} bytes; PDFs are limited to {MAX_PDF_BYTES:,} bytes (5 MB)."))
+        return rejected_result(DocumentRejected(413, "PDF-SIZE-01", f"Upload exceeds {MAX_PDF_REQUEST_BYTES:,} bytes; PDFs are "
+                                                f"limited to {MAX_PDF_BYTES:,} bytes ({human_bytes(MAX_PDF_BYTES)})."))
     return rejected_result(
-        DocumentRejected(413, "XML-SIZE-01", f"Request body exceeds {MAX_REQUEST_BODY_BYTES:,} bytes; XML is limited to {MAX_XML_BYTES:,} bytes (5 MB).")
+        DocumentRejected(413, "XML-SIZE-01", f"Request body exceeds {MAX_REQUEST_BODY_BYTES:,} bytes; XML is limited to "
+                                             f"{MAX_XML_BYTES:,} bytes ({human_bytes(MAX_XML_BYTES)}).")
     )
+
+
+def busy_body(path: str) -> dict[str, Any]:
+    """Structured 503 for a validation request that could not get an admission slot in time."""
+    message = (f"The validator is at capacity ({VALIDATION_INFLIGHT_MAX} validations in flight); nothing was processed. "
+               f"Retry in a few seconds.")
+    if path in WEBHOOK_PATHS:
+        return {"detail": message, "status": "FAIL", "valid": False}
+    return busy_result(message)
+
+
+class ValidationAdmissionMiddleware:
+    """Bound how many validation requests hold a body, parse trees and engine time at once.
+
+    It wraps the body-size middleware, so a request waiting for a slot has not had its body read yet: queued requests
+    cost a coroutine, not megabytes. A request that cannot get a slot within `timeout_s` gets a structured 503 with
+    Retry-After instead of piling up behind slow documents (T-052: memory stays bounded under any concurrency)."""
+
+    def __init__(self, app: ASGIApp, paths: frozenset[str], max_inflight: int, timeout_s: float,
+                 max_declared_xml_bytes: int | None = None) -> None:
+        self.app = app
+        self.paths = paths
+        self.timeout_s = timeout_s
+        self.max_inflight = max_inflight
+        self.max_declared_xml_bytes = max_declared_xml_bytes
+        self._sem: asyncio.Semaphore | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _declares_oversized_xml(self, scope: Scope) -> int | None:
+        headers = dict(scope["headers"])
+        ctype = headers.get(b"content-type", b"").split(b";")[0].strip().lower()
+        declared = headers.get(b"content-length", b"")
+        if self.max_declared_xml_bytes is None or ctype not in (b"application/xml", b"text/xml") or not declared.isdigit():
+            return None
+        return int(declared) if int(declared) > self.max_declared_xml_bytes else None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST" or scope.get("path", "") not in self.paths:
+            await self.app(scope, receive, send)
+            return
+        oversized = self._declares_oversized_xml(scope)
+        if oversized is not None:  # answered from the header alone, also when every slot is taken
+            exc = DocumentRejected(413, "XML-SIZE-01", f"XML is {oversized:,} bytes; the limit is {MAX_XML_BYTES:,} "
+                                                       f"bytes ({human_bytes(MAX_XML_BYTES)}).")
+            await JSONResponse(rejected_result(exc), status_code=413)(scope, receive, send)
+            return
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._loop is not loop:  # one semaphore per event loop (tests run several loops)
+            self._sem, self._loop = asyncio.Semaphore(self.max_inflight), loop
+        sem = self._sem
+        try:
+            await asyncio.wait_for(sem.acquire(), self.timeout_s)
+        except TimeoutError:
+            response = JSONResponse(busy_body(scope.get("path", "")), status_code=503,
+                                    headers={"Retry-After": "5", "Cache-Control": "no-store"})
+            await response(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            sem.release()
 
 
 class BodySizeLimitMiddleware:
@@ -281,6 +359,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     database = db or Database(cfg.database_path)
     limiter = rate_limiter or TokenBucketRateLimiter()
     templates = build_templates()
+    official.get_engine().load()  # before the landing samples run, so their shown validation time excludes the start-up
     scenarios = build_scenarios()
     if cfg.ip_hash_salt == DEFAULT_SALT:
         log.warning("IP_HASH_SALT is the public default; set a random value in production.")
@@ -295,6 +374,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         if not await run_in_threadpool(engine.load):
             log.error("Official validation engine unavailable: %s", engine.error)
         yield
+        await run_in_threadpool(engine.close)
         if db is None:
             database.close()
 
@@ -305,9 +385,14 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "KSeF FA(2)/FA(3), Facturae and Veri*factu. The official XSD and Schematron artefacts (CEN EN 16931 1.3.16, "
             "XRechnung 3.0.2, KSeF, Facturae and AEAT schemas) run offline from a pinned bundle; every issue names its "
             "rule ID, artefact version, XPath and line. While the engine is in field QA a PASS is not a certified "
-            "compliance verdict: verify independently before regulatory submission. Signed Stripe (invoice.finalized) "
-            "and WooCommerce (order) webhooks generate XRechnung 3.0 UBL or Factur-X CII, validate it with the same "
-            "engine and store a receipt plus the XML (auth-gated download)."
+            "compliance verdict: verify independently before regulatory submission. "
+            f"Input limits: {public_limits()['summary']} "
+            "Self-hosted bridge: with STRIPE_WEBHOOK_SECRET / WOOCOMMERCE_WEBHOOK_SECRET set, signed Stripe "
+            "(invoice.finalized) and WooCommerce (order) webhooks generate XRechnung 3.0 UBL or Factur-X CII, validate "
+            "it with the same engine and store a receipt plus the XML (auth-gated download); without a secret the "
+            "endpoint answers 503 'not configured'. "
+            + ("This server has the bridge configured." if (cfg.stripe_webhook_secret or cfg.woocommerce_webhook_secret)
+               else "This server has no webhook secret configured (hosted bridge: waitlist).")
         ),
         version=__version__,
         docs_url="/docs",
@@ -326,6 +411,13 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         max_bytes=MAX_REQUEST_BODY_BYTES,
         path_limits={**{p: MAX_PDF_REQUEST_BYTES for p in PDF_PATHS}, BATCH_PATH: MAX_BATCH_BODY_BYTES,
                      **{p: MAX_WEBHOOK_BODY_BYTES for p in WEBHOOK_PATHS}},
+    )
+    app.add_middleware(
+        ValidationAdmissionMiddleware,
+        paths=VALIDATION_PATHS,
+        max_inflight=VALIDATION_INFLIGHT_MAX,
+        timeout_s=float(VALIDATION_QUEUE_TIMEOUT_S),
+        max_declared_xml_bytes=MAX_XML_BYTES + 1024,  # slack: BOM and surrounding whitespace are not counted
     )
     app.add_middleware(
         CORSMiddleware,
@@ -366,7 +458,8 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(429, "Rate limit exceeded. Please retry shortly.", headers={"Retry-After": str(retry_after)})
 
     def page_context(**extra: Any) -> dict[str, Any]:
-        return {"base_url": cfg.public_base_url, "rule_count": len(RULES), **extra}
+        return {"base_url": cfg.public_base_url, "rule_count": len(RULES),
+                "bridge_live": bool(cfg.stripe_webhook_secret or cfg.woocommerce_webhook_secret), **extra}
 
     def render_home(request: Request, *, active: str = "xrechnung-valid", xml_value: str = "",
                     user_result: dict[str, Any] | None = None, user_status: int = 200,
@@ -429,7 +522,10 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "rule_count": len(RULES),
             "supported_profiles": [{"key": k, "label": v} for k, v in SUPPORTED_PROFILES.items()],
             "max_xml_bytes": MAX_XML_BYTES,
+            "max_xml_tags": MAX_XML_TAGS,
+            "max_invoice_lines": MAX_INVOICE_LINES,
             "max_request_body_bytes": MAX_REQUEST_BODY_BYTES,
+            "limits": public_limits(),
             "verdict_scope": VERDICT_SCOPE,
             "max_pdf_bytes": MAX_PDF_BYTES,
             "batch": {"free_max_invoices": BATCH_FREE_MAX, "pro_max_invoices": BATCH_PRO_MAX, "max_body_bytes": MAX_BATCH_BODY_BYTES},
@@ -957,15 +1053,20 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
     @app.get("/llms.txt", response_class=PlainTextResponse, include_in_schema=False)
     async def llms() -> str:
         base = cfg.public_base_url
+        bridge_live = bool(cfg.stripe_webhook_secret or cfg.woocommerce_webhook_secret)
         lines = [
             "# EuroInvoice Shield by VelaGrid",
             "",
             "> Public Beta. Hosted, XXE-safe validation for European B2B e-invoices: "
             "EN 16931 UBL 2.1 and CII, XRechnung 3.0, ZUGFeRD 2.x, Factur-X 1.0 (XML or PDF/A-3), Polish KSeF FA(2)/FA(3), "
             "Spanish Facturae and Veri*factu. Exact Decimal VAT math, Veri*factu hash-chain recomputation, and advisory "
-            "IBAN / BIC / VAT ID / NIF checksums. The official XSD and Schematron artefacts (CEN EN 16931 1.3.16, "
-            "XRechnung 3.0.2, KSeF FA(2)/FA(3), Facturae 3.2.x, AEAT Veri*factu) run offline from a pinned bundle. "
+            "IBAN / BIC / VAT ID / NIF checksums (warnings, as in the official validators). What runs offline from a "
+            "pinned bundle: official CEN EN 16931 1.3.16 and XRechnung 3.0.2 XSD + Schematron for UBL and CII; official "
+            "XSD plus VelaGrid rule checks for KSeF FA(2)/FA(3), Facturae 3.2.x and AEAT Veri*factu; CII D16B XSD plus "
+            "CEN EN 16931 core rules for Factur-X / ZUGFeRD (the FeRD per-profile Schematron is not run yet). "
             "While the engine is in field QA a PASS is not a certified compliance verdict: verify independently.",
+            "",
+            f"Input limits: {public_limits()['summary']}",
             "",
             f"Canonical site: {base}/",
             "",
@@ -973,8 +1074,9 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             f"- [Validator]({base}/): paste or upload an e-invoice XML or Factur-X / ZUGFeRD PDF and get a scored report with official rule IDs, XPaths and line numbers",
             f"- [Rule reference]({base}/rules): every check with its EN 16931 / national source",
             f"- [Country mandates]({base}/mandates): e-invoicing timelines, formats and rules for DE, FR, PL, ES",
-            f"- [Stripe & WooCommerce webhooks]({base}/integrations/webhooks): signed invoice / order webhooks become "
-            "XRechnung 3.0 or Factur-X XML, validated with the official artefacts; dry run with a test payload",
+            f"- [Stripe & WooCommerce webhooks]({base}/integrations/webhooks): try the mapping with a dry run (test payload, "
+            "nothing stored). Live signed webhooks are " + ("enabled on this server" if bridge_live else
+            "self-hosted only (set the webhook secret); not enabled on this hosted server, waitlist"),
             f"- [Sitemap]({base}/sitemap.xml)",
             "",
             "## Country mandate hubs",
@@ -983,17 +1085,24 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         lines += [
             "",
             "## API",
-            f"- [Health]({base}/api/v1/health): status, rule count, supported profiles",
+            f"- [Health]({base}/api/v1/health): status, rule count, supported profiles, enforced input limits",
             f"- POST {base}/api/v1/validate: JSON {{\"xml\": \"...\", \"profile\": \"auto\"}}, raw application/xml, or multipart 'file' "
-            "(XML ≤ 5 MB; a Factur-X / ZUGFeRD PDF uploaded here is routed to PDF extraction)",
-            f"- POST {base}/api/v1/validate-pdf: Factur-X / ZUGFeRD PDF/A-3 (multipart 'file' or raw application/pdf, ≤ 5 MB); "
-            "extracts the embedded XML safely and returns the report plus pdf_extraction metadata",
+            f"(XML ≤ {human_bytes(MAX_XML_BYTES)}, ≤ {MAX_XML_TAGS:,} tags, ≤ {MAX_INVOICE_LINES:,} lines, else 413; "
+            "a Factur-X / ZUGFeRD PDF uploaded here is routed to PDF extraction)",
+            f"- POST {base}/api/v1/validate-pdf: Factur-X / ZUGFeRD PDF/A-3 (multipart 'file' or raw application/pdf, "
+            f"≤ {human_bytes(MAX_PDF_BYTES)}); extracts the embedded XML safely and returns the report plus pdf_extraction metadata",
             f"- POST {base}/api/v1/validate/batch: JSON {{\"invoices\": [{{\"id\", \"xml\", \"profile\"}}]}}; "
             f"free tier up to {BATCH_FREE_MAX} invoices, Pro X-API-Key up to {BATCH_PRO_MAX}",
-            f"- POST {base}/api/v1/webhooks/stripe: Stripe invoice.finalized (Stripe-Signature HMAC-SHA256, 5-minute "
-            "tolerance) → EN 16931 XML + JSON compliance receipt; self-hosted operators set STRIPE_WEBHOOK_SECRET",
-            f"- POST {base}/api/v1/webhooks/woocommerce: WooCommerce order webhooks (X-WC-Webhook-Signature) for "
-            "processing / completed orders → EN 16931 XML + receipt",
+            f"- POST {base}/api/v1/webhooks/stripe: " + (
+                "enabled on this server. " if cfg.stripe_webhook_secret else
+                "self-hosted only: answers 503 'not configured' on this server until STRIPE_WEBHOOK_SECRET is set "
+                "(hosted bridge: waitlist). ") +
+            "Stripe invoice.finalized (Stripe-Signature HMAC-SHA256, 5-minute tolerance) → EN 16931 XML + JSON receipt",
+            f"- POST {base}/api/v1/webhooks/woocommerce: " + (
+                "enabled on this server. " if cfg.woocommerce_webhook_secret else
+                "self-hosted only: answers 503 'not configured' on this server until WOOCOMMERCE_WEBHOOK_SECRET is set "
+                "(hosted bridge: waitlist). ") +
+            "WooCommerce processing / completed order webhooks (X-WC-Webhook-Signature) → EN 16931 XML + receipt",
             f"- POST {base}/api/v1/webhooks/dry-run?source=stripe|woocommerce&format=xrechnung-ubl|en16931-ubl|facturx-cii: "
             "map and validate a test payload, nothing stored",
             f"- GET {base}/api/v1/webhooks/artifacts/{{id}} and /api/v1/webhooks/receipts/{{id}}: stored XML and receipt "

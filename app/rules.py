@@ -8,6 +8,16 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from app.limits import (
+    ENGINE_HEAP_MB,
+    ENGINE_TIMEOUT_S,
+    MAX_INVOICE_LINES,
+    MAX_PDF_BYTES,
+    MAX_XML_BYTES,
+    MAX_XML_TAGS,
+    human_bytes,
+)
+
 EN = "EN 16931"
 XR = "XRechnung"
 ZF = "ZUGFeRD"
@@ -60,11 +70,21 @@ RULES: tuple[Rule, ...] = (
        "Escape '&' as &amp;, close every element, and save the file as UTF-8.",
        "<cbc:Note>Tom & Jerry GmbH</cbc:Note>\n<cbc:ID>INV-1</cbc:Id>",
        "<cbc:Note>Tom &amp; Jerry GmbH</cbc:Note>\n<cbc:ID>INV-1</cbc:ID>"),
-    _R("XML-SIZE-01", "Payload must not exceed 5 MB", "error", "xml", ALL_EU, "—",
-       "The XML is larger than 5,242,880 bytes (5 MB), or has more than 300,000 markup tags (a parse-memory guard). Real B2B invoices are typically 5–60 KB; official test invoices with embedded base64 attachments reach about 3.3 MB.",
+    _R("XML-SIZE-01", f"Payload must not exceed {human_bytes(MAX_XML_BYTES)} or {MAX_XML_TAGS:,} tags", "error", "xml", ALL_EU, "—",
+       f"The XML is larger than {MAX_XML_BYTES:,} bytes ({human_bytes(MAX_XML_BYTES)}), or has more than {MAX_XML_TAGS:,} markup tags (a validation-memory guard, checked before parsing). Real B2B invoices are typically 5–60 KB; official test invoices with embedded base64 attachments reach about 3.3 MB and ~200 tags.",
        "Move embedded attachments (BG-24) out of the XML or validate the invoice without them.",
-       "<cac:AdditionalDocumentReference>\n  <cbc:EmbeddedDocumentBinaryObject>JVBERi0x… (4 MB)</cbc:EmbeddedDocumentBinaryObject>",
+       "<cac:AdditionalDocumentReference>\n  <cbc:EmbeddedDocumentBinaryObject>JVBERi0x… (6 MB)</cbc:EmbeddedDocumentBinaryObject>",
        "<cac:AdditionalDocumentReference>\n  <cbc:ID>Timesheet-2026-01</cbc:ID>\n  <cac:Attachment><cac:ExternalReference><cbc:URI>https://…</cbc:URI></cac:ExternalReference></cac:Attachment>"),
+    _R("XML-SIZE-02", f"Invoice must not exceed {MAX_INVOICE_LINES:,} lines", "error", "xml", ALL_EU, "BG-25",
+       f"The document has more than {MAX_INVOICE_LINES:,} invoice lines (UBL InvoiceLine / CreditNoteLine, CII IncludedSupplyChainTradeLineItem, KSeF FaWiersz, Facturae InvoiceLine). Validation memory grows with the number of lines, so this guard is checked before parsing. Typical B2B invoices carry 1–200 lines.",
+       f"Split the billing run into several invoices of at most {MAX_INVOICE_LINES:,} lines, or aggregate repeated items into one line with a quantity.",
+       "<cac:InvoiceLine><cbc:ID>1</cbc:ID>…</cac:InvoiceLine>\n…\n<cac:InvoiceLine><cbc:ID>9594</cbc:ID>…</cac:InvoiceLine>",
+       "<cac:InvoiceLine>\n  <cbc:ID>1</cbc:ID>\n  <cbc:InvoicedQuantity unitCode=\"C62\">9594</cbc:InvoicedQuantity>\n  …\n</cac:InvoiceLine>"),
+    _R("XML-SIZE-03", "Official validation must finish within its memory and time budget", "error", "xml", ALL_EU, "—",
+       f"The document is within the size limits, but the official XSD + Schematron run needed more than the {ENGINE_HEAP_MB} MiB of memory or the {ENGINE_TIMEOUT_S:g} seconds one document may use. This happens when thousands of elements each break many rules, or when very many VAT breakdown rows meet very many lines. The run is stopped and no verdict is given.",
+       "Fix the error that repeats on every line first (validate a copy with a few lines to see it), or split the invoice into smaller documents.",
+       "<cac:InvoiceLine/>\n<cac:InvoiceLine/>\n… (1,700 lines that each break a dozen rules)",
+       "<cac:InvoiceLine>\n  <cbc:ID>1</cbc:ID>\n  <cbc:InvoicedQuantity unitCode=\"C62\">1</cbc:InvoicedQuantity>\n  …\n</cac:InvoiceLine>"),
     _R("XML-FMT-01", "Root element must be a supported e-invoice syntax", "error", "xml", ALL_EU, "—",
        "The root element is not UBL Invoice-2/CreditNote-2, CII CrossIndustryInvoice:100, KSeF FA(2) Faktura, Facturae or a Veri*factu RegistroFacturacionAlta.",
        "Check the root element name and its namespace URI; a typo in the namespace makes the document unrecognisable.",
@@ -88,8 +108,8 @@ RULES: tuple[Rule, ...] = (
        "A Facturae <Extensions> block uses a vendor schema that is not part of the official format bundle, so its content cannot be validated. Everything outside the extension was validated.",
        "Nothing to fix if your receiver expects the extension; otherwise remove it.",
        "<Extensions><VendorExt xmlns=\"urn:vendor\">…</VendorExt></Extensions>", "<!-- no Extensions block -->"),
-    _R("PDF-SIZE-01", "PDF upload must not exceed 5 MB", "error", "xml", (XR, ZF, FX), "—",
-       "The uploaded Factur-X / ZUGFeRD PDF is larger than 5 MB (5,242,880 bytes). Hybrid invoices are usually 30–400 KB; very large files typically carry scanned images or unoptimised fonts.",
+    _R("PDF-SIZE-01", f"PDF upload must not exceed {human_bytes(MAX_PDF_BYTES)}", "error", "xml", (XR, ZF, FX), "—",
+       f"The uploaded Factur-X / ZUGFeRD PDF is larger than {human_bytes(MAX_PDF_BYTES)} ({MAX_PDF_BYTES:,} bytes). Hybrid invoices are usually 30–400 KB; very large files typically carry scanned images or unoptimised fonts.",
        "Re-export the PDF/A-3 with subsetted fonts and compressed images, or validate the embedded XML directly via POST /api/v1/validate.",
        "invoice-scan.pdf  (11.4 MB, 300 dpi page images)",
        "invoice.pdf  (180 KB, PDF/A-3b, subsetted fonts)"),
@@ -227,8 +247,8 @@ RULES: tuple[Rule, ...] = (
        "The payment account identifier looks like an IBAN but its length is wrong for the country or the mod-97 remainder is not 1 — a typical single-digit typo. Official validators do not check IBAN digits (test suites use placeholders), so this is a warning; a payment to this account would still bounce.",
        "Re-copy the IBAN from the bank statement. One wrong digit always breaks the checksum.",
        "<ram:IBANID>FR1420041010050500013M02607</ram:IBANID>", "<ram:IBANID>FR1420041010050500013M02606</ram:IBANID>"),
-    _R("IBAN-FMT-01", "SEPA credit transfer account must be an IBAN", "error", "identifiers", ALL_EU, "BT-84",
-       "Payment means code 58 (SEPA credit transfer) requires the payee account BT-84 to be an IBAN (EPC SEPA rulebook), but the account field holds text that is not an IBAN at all (for example a domestic account number or a placeholder). Stricter than the EN 16931 Schematron, which does not inspect BT-84; XRechnung's BR-DE-19 asks for the same.",
+    _R("IBAN-FMT-01", "SEPA credit transfer account should be an IBAN", "warning", "identifiers", ALL_EU, "BT-84",
+       "Payment means code 58 (SEPA credit transfer) expects the payee account BT-84 to be an IBAN (EPC SEPA rulebook), but the account field holds text that is not an IBAN at all (for example a domestic account number or a placeholder). The EN 16931 Schematron does not inspect BT-84 and XRechnung's BR-DE-19 is itself a warning, so — like IBAN-MOD97, VAT-FMT-01 and BIC-FMT-01 — this is a warning: the invoice keeps valid: true. Fix it anyway: a payment run will bounce.",
        "Put the payee's IBAN in BT-84. For a non-IBAN account use payment means 30 with ProprietaryID (CII) or a non-SEPA code.",
        "<cbc:PaymentMeansCode>58</cbc:PaymentMeansCode>\n<cac:PayeeFinancialAccount><cbc:ID>1234567890</cbc:ID></cac:PayeeFinancialAccount>",
        "<cbc:PaymentMeansCode>58</cbc:PaymentMeansCode>\n<cac:PayeeFinancialAccount><cbc:ID>DE75512108001245126199</cbc:ID></cac:PayeeFinancialAccount>"),

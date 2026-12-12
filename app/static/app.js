@@ -135,7 +135,11 @@
     if (ov && ov.scenario) {
       var off = document.createElement("p");
       off.className = "official-src mono";
-      off.textContent = ov.scenario + " · " + ov.status + (ov.bundle_version ? " · bundle " + ov.bundle_version : "");
+      off.textContent = ov.scenario + " · Official " + (ov.schematron_run ? "XSD/Schematron " : "XSD ") + ov.status + " · ";
+      var overall = document.createElement("strong");
+      overall.className = "overall overall-" + String(result.status || "").toLowerCase();
+      overall.textContent = "Overall " + result.status;
+      off.appendChild(overall);
       panel.appendChild(off);
     }
     var issues = (result.errors || []).concat(result.warnings || []);
@@ -194,7 +198,8 @@
   var pdfCard = $("[data-pdf-card]");
   var validateBtn = $("[data-validate]");
   var pendingPdf = null;
-  var MAX_PDF = 5 * 1048576;
+  var MAX_PDF = 5 * 1024 * 1024; // = app.limits.MAX_PDF_BYTES
+  var MAX_XML = 4 * 1024 * 1024; // = app.limits.MAX_XML_BYTES (tag / line limits are checked by the server)
 
   function isPdf(file) {
     return !!file && (file.type === "application/pdf" || /\.pdf$/i.test(file.name || ""));
@@ -220,16 +225,16 @@
     if (isPdf(file)) {
       if (file.size > MAX_PDF) {
         setPdf(null);
-        if (fileName) { fileName.textContent = "Over 5 MB"; }
+        if (fileName) { fileName.textContent = "PDF over 5 MiB"; }
         return;
       }
       setPdf(file);
       return;
     }
     setPdf(null);
-    if (file.size > 5 * 1048576) {
+    if (file.size > MAX_XML) {
       textarea.value = "";
-      if (fileName) { fileName.textContent = "Over 5 MB"; }
+      if (fileName) { fileName.textContent = "XML over 4 MiB"; }
       return;
     }
     var reader = new FileReader();

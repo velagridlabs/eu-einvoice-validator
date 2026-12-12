@@ -26,8 +26,12 @@
           <span class="hz-label"><span class="cc mono">{{ m.code }}</span><span class="hz-country">{{ m.country }}</span></span>
           <span class="hz-track">
             <span class="hz-today q-{{ quarter(today) | trim }}" aria-hidden="true"></span>
-            {% for item in m.timeline(today) if item.m.when and item.m.when.year >= 2025 and item.m.when.year <= 2028 %}
-            <span class="hz-mark q-{{ quarter(item.m.when) | trim }} is-{{ item.state }}" title="{{ item.m.label }} · {{ item.m.title }}"><span class="visually-hidden">{{ item.m.label }}: {{ item.m.title }}</span></span>
+            {% for day in m.timeline(today) | selectattr('m.when') | groupby('m.when') if 2025 <= day.grouper.year <= 2028 %}
+            <span class="hz-day q-{{ quarter(day.grouper) | trim }}">
+              {% for item in day.list %}
+              <span class="hz-mark is-{{ item.state }}" title="{{ item.m.label }} · {{ item.m.title }}"><span class="visually-hidden">{{ item.m.label }}: {{ item.m.title }}</span></span>
+              {% endfor %}
+            </span>
             {% endfor %}
           </span>
         </a>

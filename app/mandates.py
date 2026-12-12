@@ -52,14 +52,15 @@ class Mandate:
         """Milestones with a server-computed state: done / next / upcoming / pending."""
         today = today or date.today()
         out: list[dict[str, object]] = []
-        next_found = False
+        # Milestones that share the next date are all "next".
+        next_date = min((m.when for m in self.milestones if m.when and m.when > today), default=None)
         for m in self.milestones:
             if m.when is None:
                 state = "pending"
             elif m.when <= today:
                 state = "done"
-            elif not next_found:
-                state, next_found = "next", True
+            elif m.when == next_date:
+                state = "next"
             else:
                 state = "upcoming"
             out.append({"m": m, "state": state})
@@ -136,18 +137,18 @@ MANDATES: dict[str, Mandate] = {
             slug="poland-ksef",
             country="Poland",
             code="PL",
-            title="Poland KSeF mandatory e-invoicing 2026: FA(2) and FA(3) structured invoices",
-            h1="Poland: KSeF structured invoices 2026",
-            lede="Clearance through the national KSeF platform. Mandatory for everyone in 2026.",
-            description="Polish KSeF mandate 2026: phased dates, FA(2)/FA(3) structured XML, NIP mod-11 and P_13/P_14/P_15 rules, plus a validation API.",
+            title="Poland KSeF mandatory e-invoicing 2026–2027: FA(2) and FA(3) structured invoices",
+            h1="Poland: KSeF structured invoices 2026–2027",
+            lede="Clearance through the national KSeF platform. Mandatory for most taxpayers since 2026, and for the smallest from 1 January 2027.",
+            description="Polish KSeF mandate 2026–2027: phased dates, FA(2)/FA(3) structured XML, NIP mod-11 and P_13/P_14/P_15 rules, plus a validation API.",
             regime="Clearance · KSeF assigns the invoice number",
             channel="KSeF API (Ministry of Finance)",
             legal_basis="Polish VAT Act, KSeF amendments 2023 & 2025",
             milestones=(
                 Milestone(date(2023, 9, 1), "1 Sep 2023", "FA(2) voluntary", "FA(2) logical structure available for voluntary KSeF invoicing."),
-                Milestone(date(2026, 2, 1), "1 Feb 2026", "Large taxpayers", "Mandatory issuing for 2024 sales above PLN 200 million; all must receive via KSeF."),
-                Milestone(date(2026, 4, 1), "1 Apr 2026", "All VAT taxpayers", "Mandatory issuing for every other VAT-registered business."),
-                Milestone(date(2027, 1, 1), "1 Jan 2027", "Reliefs end", "Small-invoice relief (≤ PLN 10,000/month) ends; penalties apply."),
+                Milestone(date(2026, 2, 1), "1 Feb 2026", "Large taxpayers", "Mandatory issuing for 2024 sales above PLN 200 million including VAT; all must receive via KSeF."),
+                Milestone(date(2026, 4, 1), "1 Apr 2026", "Everyone except the smallest", "Mandatory issuing for all other taxpayers, except those whose invoiced sales do not exceed PLN 10,000 gross a month."),
+                Milestone(date(2027, 1, 1), "1 Jan 2027", "Smallest taxpayers & cash registers", "Mandatory issuing for taxpayers with invoiced sales up to PLN 10,000 gross a month. Also covers invoices issued from cash registers and receipts up to PLN 450 with the buyer's NIP."),
             ),
             formats=(
                 FormatSpec("FA(3)", "KSeF XML", "Schema required for the 2026 mandate. Validated here against the official FA(3) XSD, plus NIP, VAT, line and total arithmetic."),
@@ -157,7 +158,8 @@ MANDATES: dict[str, Mandate] = {
             rule_ids=("KSEF-HDR-01", "KSEF-NIP-01", "KSEF-NIP-02", "KSEF-FA-01", "KSEF-VAT-01", "KSEF-LINE-01", "KSEF-SUM-01"),
             profile="ksef",
             sample="ksef-broken",
-            watch=("NIP mod-11, VAT and total rules apply unchanged to FA(3).",
+            watch=("Fines: the start date in current law is 1 Jan 2027. Parliament has passed a bill extending the penalty-free period to the end of 2027. The bill went to the President on 27 Nov 2026 and was not yet in Dziennik Ustaw on 12 Dec 2026. The duty to use KSeF does not move.",
+                   "NIP mod-11, VAT and total rules apply unchanged to FA(3).",
                    "An invoice outside KSeF is not a valid VAT invoice once the mandate applies."),
         ),
         Mandate(
@@ -166,27 +168,28 @@ MANDATES: dict[str, Mandate] = {
             code="ES",
             title="Spain Veri*factu & Facturae: Ley Crea y Crece B2B e-invoicing compliance",
             h1="Spain: Veri*factu & Facturae compliance",
-            lede="Tamper-evident billing records in 2027. B2B e-invoicing follows Crea y Crece.",
+            lede="B2B e-invoicing is mandatory from 6 October 2027 above €8 million turnover, and from 6 October 2028 for everyone else. Veri*factu software must be ready before 6 October 2028.",
             description="Spanish e-invoicing: Veri*factu RRSIF deadlines, Facturae 3.2.x, Ley Crea y Crece B2B timeline, NIF/CIF and Huella rules with a validation API.",
             regime="Real-time records (Veri*factu) + B2B e-invoice",
             channel="AEAT Veri*factu · FACe (B2G)",
-            legal_basis="Ley 18/2022 Crea y Crece · RD 1007/2023 · RDL 15/2025",
+            legal_basis="Ley 18/2022 Crea y Crece · RD 238/2026 · Orden HAC/1028/2026 · RD 1007/2023, as amended by RDL 43/2026",
             milestones=(
                 Milestone(date(2015, 1, 15), "15 Jan 2015", "B2G Facturae via FACe", "Suppliers to public bodies send Facturae through FACe."),
                 Milestone(date(2025, 7, 29), "29 Jul 2025", "Software compliance", "Billing software sold in Spain must meet the RRSIF requirements."),
-                Milestone(date(2027, 1, 1), "1 Jan 2027", "Veri*factu · companies", "Corporate income-tax payers must use compliant billing systems."),
-                Milestone(date(2027, 7, 1), "1 Jul 2027", "Veri*factu · everyone else", "Self-employed and all remaining taxpayers."),
-                Milestone(None, "Pending", "B2B e-invoice (Crea y Crece)", "12 months after the implementing regulation for turnover > €8 M; 24 months for the rest."),
+                Milestone(date(2027, 10, 6), "6 Oct 2027", "B2B e-invoice · turnover > €8M", "Businesses with turnover above €8 million in the previous calendar year must exchange structured B2B e-invoices."),
+                Milestone(date(2028, 10, 6), "6 Oct 2028", "B2B e-invoice · everyone else", "All other businesses and professionals must exchange structured B2B e-invoices."),
+                Milestone(date(2028, 10, 6), "6 Oct 2028", "Veri*factu · all taxpayers in scope", "Invoicing software in use must meet RD 1007/2023 before this date. One deadline for companies and the self-employed."),
             ),
             formats=(
-                FormatSpec("Facturae 3.2.x", "XML", "Mandatory for B2G; expected B2B format alongside UBL/CII."),
+                FormatSpec("Facturae 3.2.x", "XML", "Mandatory for B2G. For B2B, RD 238/2026 (art. 7) accepts CII, UBL, EDIFACT and Facturae, on the EN 16931 data model."),
                 FormatSpec("Veri*factu RegistroAlta", "AEAT XML", "Chained SHA-256 Huella per record; QR code on the invoice."),
                 FormatSpec("TicketBAI", "Regional XML", "Basque Country regimes, outside Veri*factu. Not checked here.", validated=False),
             ),
             rule_ids=("ES-HDR-01", "ES-NIF-01", "ES-NIF-02", "ES-DATE-01", "ES-VAT-01", "ES-SUM-01", "VF-HASH-01"),
             profile="verifactu",
             sample=None,
-            watch=("SII filers are exempt from Veri*factu.",
+            watch=("The Veri*factu date was set by Real Decreto-ley 43/2026. The decree is in force but still awaits the vote in Congress (checked 12 Dec 2026).",
+                   "SII filers are exempt from Veri*factu.",
                    "Veri*factu dates in Spanish records use DD-MM-YYYY."),
         ),
     )

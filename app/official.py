@@ -205,7 +205,6 @@ FACTURX_SCENARIOS = {"minimum": _facturx_scenario("MINIMUM", "MINIMUM"), "basicw
 
 
 FACTURX_SHEETS = frozenset(art.location for sc in FACTURX_SCENARIOS.values() for art in sc.schematrons)
-FACTURX_EXTENDED = FACTURX_SCENARIOS["extended"].schematrons[0].location
 LARGE_DOCUMENT_TAGS = 15_000  # about 440 CII or 580 UBL lines
 LARGE_DOCUMENT_CHARS = 1_000_000  # few tags but a big embedded attachment
 # Imports the official stylesheet unchanged and replaces only how it writes a finding's location: same text, but the
@@ -361,6 +360,27 @@ def _xsd_xpath(path: str | None, root: etree._Element | None = None) -> str | No
 # --------------------------------------------------------------------------- engine
 
 
+def family_of(location: str) -> str:
+    """The stylesheets that are compiled, kept and dropped together: "ubl", "cii" or one Factur-X profile."""
+    for profile, scenario in FACTURX_SCENARIOS.items():
+        if any(art.location == location for art in scenario.schematrons):
+            return profile
+    return "ubl" if "/ubl/" in location or "-UBL-" in location else "cii"
+
+
+class StylesheetFamily:
+    """Compiled stylesheets with a Saxon processor of their own, which also parses the documents they check. A processor
+    keeps about 1 MiB of every stylesheet it ever compiled, so dropping only the stylesheet would leak: the processor
+    goes with it."""
+
+    def __init__(self) -> None:
+        from saxonche import PySaxonProcessor
+
+        self.saxon = PySaxonProcessor(license=False)
+        self.xslt = self.saxon.new_xslt30_processor()
+        self.sheets: dict[str, Any] = {}
+
+
 class OfficialEngine:
     """The engine itself; in production it lives in the worker process (app.engine_worker). Compiles lazily, then
     serialises validation behind one lock (Saxon and libxml2 schema objects are not safe for concurrent use)."""
@@ -369,10 +389,9 @@ class OfficialEngine:
         self._lock = threading.RLock()
         self._loaded = False
         self._error: str | None = None
-        self._saxon = None
-        self._xslt = None
+        self._saxon = None  # keeps the Saxon runtime alive while families come and go
+        self._families: dict[str, StylesheetFamily] = {}
         self._xsd: dict[str, etree.XMLSchema] = {}
-        self._sheets: dict[str, Any] = {}
         self._scenarios: list[Scenario] = []
         self._catalogue: dict[str, dict[str, str]] = {}
         self._artefact_ids: dict[str, frozenset[str]] = {}
@@ -389,7 +408,6 @@ class OfficialEngine:
                 from saxonche import PySaxonProcessor
 
                 self._saxon = PySaxonProcessor(license=False)
-                self._xslt = self._saxon.new_xslt30_processor()
                 self.load_catalogue()
                 for art in self._all_schematrons():
                     if art.location not in FACTURX_SHEETS:  # those compile on first use, see _make_room
@@ -402,7 +420,7 @@ class OfficialEngine:
             self._loaded = True
             self.load_ms = round((time.perf_counter() - started) * 1000, 1)
             if self._error is None:
-                log.info("official engine loaded in %.0f ms (%d XSD, %d Schematron)", self.load_ms, len(self._xsd), len(self._sheets))
+                log.info("official engine loaded in %.0f ms (%d XSD, %d Schematron)", self.load_ms, len(self._xsd), len(self.resident()))
             return self._error is None
 
     def load_catalogue(self) -> None:
@@ -451,25 +469,31 @@ class OfficialEngine:
             self._xsd[location] = schema
         return schema
 
-    def _make_room(self, needed: set[str], *, large: bool) -> None:
-        """Drop compiled stylesheets that would not fit into ENGINE_HEAP_MB beside the `needed` ones.
+    def resident(self) -> set[str]:
+        """Locations of the stylesheets compiled right now."""
+        return {location for family in self._families.values() for location in family.sheets}
 
-        Measured minimum heaps (README, "Memory & CPU limits"): the KoSIT / CEN set with one small Factur-X profile runs
-        a 2,500-line invoice in 128 MiB, but with EXTENDED on top even a two-line one needs 176 MiB. So EXTENDED shares
-        the heap with the CII rules only, and a large Factur-X document runs alone: near the cap Saxon collects garbage
-        so often that a 2 s document can miss the 10 s budget. Dropped stylesheets compile again when a document needs
-        them (README has the times)."""
-        small = FACTURX_SHEETS - {FACTURX_EXTENDED}
-        if large and needed & FACTURX_SHEETS:
-            drop = set(self._sheets)
-        elif FACTURX_EXTENDED in needed:
-            drop = {loc for loc in self._sheets if loc in small or "/ubl/" in loc or "-UBL-" in loc}
+    def _make_room(self, name: str, *, large: bool) -> StylesheetFamily:
+        """The stylesheet family `name`, after dropping those that would not fit into ENGINE_HEAP_MB beside it.
+
+        Runs before the document is parsed, so its tree never lands on top of what the previous document needed.
+        Measured minimum heaps (README, "Memory & CPU limits"): UBL + CII with one small Factur-X profile runs a
+        2,500-line invoice in 128 MiB, but with EXTENDED on top even a two-line one needs 176 MiB. So EXTENDED shares
+        the heap with CII only, and a large Factur-X document runs alone: near the cap Saxon collects garbage so often
+        that a 2 s document can miss the 10 s budget. Dropped families compile again when a document needs them (README
+        has the times)."""
+        if name in FACTURX_SCENARIOS:
+            keep = {name} if large else {"cii", name} if name == "extended" else {"ubl", "cii", name}
         else:
-            drop = {FACTURX_EXTENDED} if large or any(loc in small or "UBL" in loc for loc in needed) else set()
-            if needed & small:
-                drop |= small
-        for location in drop - needed:
-            self._sheets.pop(location, None)
+            keep = set(self._families) - ({"extended"} if large or name == "ubl" else set())
+        for other in set(self._families) - keep:
+            del self._families[other]
+        return self._family(name)
+
+    def _family(self, name: str) -> StylesheetFamily:
+        if name not in self._families:
+            self._families[name] = StylesheetFamily()
+        return self._families[name]
 
     def compile_facturx(self) -> int:
         """Compile every Factur-X stylesheet once (build-time check that the bundle is complete and fits the heap)."""
@@ -477,18 +501,19 @@ class OfficialEngine:
             if not self.load():
                 raise OfficialEngineError(self._error)
             for location in sorted(FACTURX_SHEETS):
-                self._make_room({location}, large=False)
+                self._make_room(family_of(location), large=False)
                 self._sheet(location)
             return len(FACTURX_SHEETS)
 
     def _sheet(self, location: str):
-        sheet = self._sheets.get(location)
+        family = self._family(family_of(location))
+        sheet = family.sheets.get(location)
         if sheet is None:
             path = SCHEMAS_DIR / location
-            sheet = (self._xslt.compile_stylesheet(stylesheet_text=FACTURX_WRAPPER.format(path.as_uri()))
-                     if location in FACTURX_SHEETS else self._xslt.compile_stylesheet(stylesheet_file=str(path)))
+            sheet = (family.xslt.compile_stylesheet(stylesheet_text=FACTURX_WRAPPER.format(path.as_uri()))
+                     if location in FACTURX_SHEETS else family.xslt.compile_stylesheet(stylesheet_file=str(path)))
             sheet.set_property("!indent", "no")
-            self._sheets[location] = sheet
+            family.sheets[location] = sheet
         return sheet
 
     def isolation(self) -> dict[str, Any]:
@@ -519,9 +544,9 @@ class OfficialEngine:
         }
 
     # ---------------------------------------------------------------- scenario selection
-    def _match_kosit(self, node: Any) -> Scenario | None:
+    def _match_kosit(self, saxon: Any, node: Any) -> Scenario | None:
         for sc in self._scenarios:
-            xp = self._saxon.new_xpath_processor()
+            xp = saxon.new_xpath_processor()
             for prefix, uri in sc.namespaces:
                 xp.declare_namespace(prefix, uri)
             xp.set_context(xdm_item=node)
@@ -559,26 +584,24 @@ class OfficialEngine:
         return report
 
     def _validate(self, root: etree._Element, family: str) -> OfficialReport:
-        xdm, large = None, False
+        xdm = None
         if family in ("ubl", "cii"):
+            scenario, node = fallback_scenario(root), root
+            if scenario is None:
+                return OfficialReport("not_applicable", note="No official scenario matches this document.")
             # One Saxon tree per document, shared by scenario matching and every Schematron (T-052: was one per step).
             serialized = etree.tostring(root, encoding="unicode")
             large = len(serialized) > LARGE_DOCUMENT_CHARS or serialized.count("<") > LARGE_DOCUMENT_TAGS
-            fallback = fallback_scenario(root)
-            if large:  # before parsing: the tree must not land on top of the previous document's stylesheets
-                profile = fallback.schematrons if fallback and fallback.source == "ferd" else ()
-                self._make_room({art.location for art in profile}, large=True)
-            xdm = self._saxon.parse_xml(xml_text=serialized)
+            saxon = self._make_room(family_of(scenario.schematrons[0].location), large=large).saxon
+            xdm = saxon.parse_xml(xml_text=serialized)
             del serialized
-            scenario = self._match_kosit(xdm) or fallback
-            node = root
+            if scenario.source != "ferd":  # no KoSIT scenario matches a Factur-X profile URN
+                scenario = self._match_kosit(saxon, xdm) or scenario
         else:
             found = national_scenario(root)
             if found is None:
                 return OfficialReport("not_applicable", note="No bundled official schema covers this root element.")
             scenario, node = found
-        if scenario is None:
-            return OfficialReport("not_applicable", note="No official scenario matches this document.")
 
         report = OfficialReport("passed", scenario=scenario.name, scenario_source=scenario.source)
         levels = scenario.levels
@@ -587,7 +610,6 @@ class OfficialEngine:
             report.artefacts.append(scenario.xsd.to_dict())
             report.xsd_valid = self._run_xsd(scenario, node, report)
         if scenario.schematrons and report.xsd_valid is not False:
-            self._make_room({art.location for art in scenario.schematrons}, large=large)
             for art in scenario.schematrons:
                 report.artefacts.append(art.to_dict())
                 evaluated |= self._artefact_ids.get(art.location, frozenset())

@@ -133,51 +133,45 @@ def engine():
 
 def test_profile_stylesheets_compile_on_demand_and_extended_never_stacks(engine):
     """Every stylesheet at once needs about 200 MiB of heap, the cap is 160: residency is what keeps T-052's limit."""
-    assert not official.FACTURX_SHEETS & set(engine._sheets)
-    for profile in ("basic", "minimum", "extended"):
+    assert not official.FACTURX_SHEETS & engine.resident() and set(engine._families) == {"ubl", "cii"}
+    for profile, families in (("basic", {"ubl", "cii", "basic"}), ("minimum", {"ubl", "cii", "minimum"}), ("extended", {"cii", "extended"})):
         assert engine.validate_raw(facturx_invoice(profile).encode(), "cii").status == "passed"
-        resident = official.FACTURX_SHEETS & set(engine._sheets)
-        assert len(resident) == 1 and PROFILES[profile].replace(" ", "-") in next(iter(resident))
-    assert not any("UBL" in loc for loc in engine._sheets)  # EXTENDED shares the heap with the CII rules only
+        assert set(engine._families) == families and len(official.FACTURX_SHEETS & engine.resident()) == 1
     assert engine.validate_raw(XRECHNUNG_VALID.encode(), "ubl").status == "passed"
-    assert official.FACTURX_EXTENDED not in engine._sheets
+    assert set(engine._families) == {"ubl", "cii"}
 
 
-def test_large_document_does_not_share_the_heap_with_extended(engine):
+@pytest.mark.parametrize("name,doc,syntax,expected", [
+    ("600 UBL lines", line_invoice(600), "ubl", {"ubl", "cii"}),
+    ("2 MB attachment, few tags", attachment_invoice(2 * 2**20), "ubl", {"ubl", "cii"}),
+    ("600 CII lines", facturx_invoice("en16931", 600).encode(), "cii", {"cii"}),
+    ("600 BASIC lines", facturx_invoice("basic", 600).encode(), "cii", {"basic"}),
+    ("600 EXTENDED lines", facturx_invoice("extended", 600).encode(), "cii", {"extended"}),
+])
+def test_room_for_a_large_document_is_made_before_it_is_parsed(engine, monkeypatch, name, doc, syntax, expected):
+    """Found under load: a big tree parsed on top of the previous document's EXTENDED rules overran the heap."""
     assert engine.validate_raw(facturx_invoice("extended").encode(), "cii").status == "passed"
-    assert engine.validate_raw(line_invoice(1_000), "ubl").status == "passed"
-    assert official.FACTURX_EXTENDED not in engine._sheets
+    make_room, at_parse = engine._make_room, []
+
+    def spy(family, *, large):
+        result = make_room(family, large=large)
+        at_parse.append((large, set(engine._families)))
+        return result
+
+    monkeypatch.setattr(engine, "_make_room", spy)
+    assert engine.validate_raw(doc, syntax).status == "passed"
+    assert len(at_parse) == 1 and at_parse[0][0] is True
+    assert at_parse[0][1] <= expected | {"cii"} and (syntax != "cii" or at_parse[0][1] == expected)
 
 
-def test_big_attachment_counts_as_large(engine):
-    """Few tags, 2 MB of base64: a tag count alone would leave EXTENDED in the heap while this is parsed."""
-    assert engine.validate_raw(facturx_invoice("extended").encode(), "cii").status == "passed"
-    engine._make_room = lambda needed, *, large: rooms.append(large)
-    rooms = []
-    assert engine.validate_raw(attachment_invoice(2 * 2**20), "ubl").status == "passed"
-    assert rooms == [True, True]  # before parsing, and again once the scenario is known
-
-
-@pytest.mark.parametrize("profile", ["basic", "extended", "en16931"])
-def test_room_for_a_large_document_is_made_before_it_is_parsed(engine, profile):
-    """Found under load: a 2,500-line tree parsed on top of the previous document's EXTENDED rules overran the heap."""
-    assert engine.validate_raw(facturx_invoice("extended").encode(), "cii").status == "passed"
-    saxon, seen = engine._saxon, []
-
-    class Spy:
-        def __getattr__(self, name):
-            return getattr(saxon, name)
-
-        def parse_xml(self, **kwargs):
-            seen.append(set(engine._sheets))
-            return saxon.parse_xml(**kwargs)
-
-    engine._saxon = Spy()
-    assert engine.validate_raw(facturx_invoice(profile, 600).encode(), "cii").status == "passed"
-    if profile == "en16931":
-        assert official.FACTURX_EXTENDED not in seen[0]
-    else:  # a Factur-X document of this size runs alone
-        assert seen[0] <= {official.FACTURX_SCENARIOS[profile].schematrons[0].location}
+def test_dropping_a_profile_also_drops_its_saxon_processor(engine):
+    """A processor keeps about 1 MiB of each stylesheet it compiled: reusing it killed the worker after ~90 swaps."""
+    assert engine.validate_raw(facturx_invoice("basic").encode(), "cii").status == "passed"
+    first = engine._families["basic"].saxon
+    assert first is not engine._families["cii"].saxon
+    assert engine.validate_raw(facturx_invoice("minimum").encode(), "cii").status == "passed"
+    assert engine.validate_raw(facturx_invoice("basic").encode(), "cii").status == "passed"
+    assert engine._families["basic"].saxon is not first
 
 
 def test_location_override_changes_nothing_but_whitespace(engine):

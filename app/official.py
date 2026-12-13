@@ -643,6 +643,7 @@ class OfficialEngine:
                 self._collect_findings(svrl, art, root, levels, report)
             finally:
                 svrl.truncate(0)  # Saxon closes its own handle only at its next garbage collection
+                sheet.clear_parameters()  # or the compiled stylesheet keeps this invoice's tree until it runs again
 
     @staticmethod
     def _collect_findings(svrl: IO[bytes], art: Artefact, root: etree._Element, levels: dict[str, str],

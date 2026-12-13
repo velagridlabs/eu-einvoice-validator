@@ -325,7 +325,7 @@ def test_repeated_warnings_cannot_hide_a_later_error():
     svrl = (f"<svrl:schematron-output {ns}>" + finding.format("W-1", "warning", "W-1") * 900
             + finding.format("E-1", "fatal", "E-1") * 900 + "</svrl:schematron-output>")
     engine = official.OfficialEngine()
-    engine._sheet = lambda location: SimpleNamespace(
+    engine._sheet = lambda location: SimpleNamespace(clear_parameters=lambda: None,
         transform_to_file=lambda xdm_node, output_file: Path(output_file).write_text(svrl, encoding="utf-8"))
     report = official.OfficialReport("passed")
     art = official.Artefact("schematron", "test", "1", "x.xsl")

@@ -207,6 +207,7 @@ FACTURX_SCENARIOS = {"minimum": _facturx_scenario("MINIMUM", "MINIMUM"), "basicw
 FACTURX_SHEETS = frozenset(art.location for sc in FACTURX_SCENARIOS.values() for art in sc.schematrons)
 FACTURX_EXTENDED = FACTURX_SCENARIOS["extended"].schematrons[0].location
 LARGE_DOCUMENT_TAGS = 15_000  # about 440 CII or 580 UBL lines
+LARGE_DOCUMENT_CHARS = 1_000_000  # few tags but a big embedded attachment
 # Imports the official stylesheet unchanged and replaces only how it writes a finding's location: same text, but the
 # position comes from xsl:number (cached by Saxon) instead of counting all preceding siblings again for every finding,
 # which takes quadratic time on an invoice that breaks a rule on every line.
@@ -562,7 +563,7 @@ class OfficialEngine:
         if family in ("ubl", "cii"):
             # One Saxon tree per document, shared by scenario matching and every Schematron (T-052: was one per step).
             serialized = etree.tostring(root, encoding="unicode")
-            large = serialized.count("<") > LARGE_DOCUMENT_TAGS
+            large = len(serialized) > LARGE_DOCUMENT_CHARS or serialized.count("<") > LARGE_DOCUMENT_TAGS
             fallback = fallback_scenario(root)
             if large:  # before parsing: the tree must not land on top of the previous document's stylesheets
                 profile = fallback.schematrons if fallback and fallback.source == "ferd" else ()

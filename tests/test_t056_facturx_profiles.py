@@ -12,7 +12,7 @@ from app.samples import XRECHNUNG_VALID
 from app.validator import parse_iso_date, validate_document
 from tests.conftest import FACTURAE_VALID, VERIFACTU_VALID
 from tests.facturx_fixtures import URN, facturx_invoice, rule_breaking_lines
-from tests.large_invoice import line_invoice
+from tests.large_invoice import attachment_invoice, line_invoice
 from tests.pdf_fixtures import make_pdf
 from tests.test_t039_accuracy import KSEF_VALID, _rehash
 
@@ -147,6 +147,15 @@ def test_large_document_does_not_share_the_heap_with_extended(engine):
     assert engine.validate_raw(facturx_invoice("extended").encode(), "cii").status == "passed"
     assert engine.validate_raw(line_invoice(1_000), "ubl").status == "passed"
     assert official.FACTURX_EXTENDED not in engine._sheets
+
+
+def test_big_attachment_counts_as_large(engine):
+    """Few tags, 2 MB of base64: a tag count alone would leave EXTENDED in the heap while this is parsed."""
+    assert engine.validate_raw(facturx_invoice("extended").encode(), "cii").status == "passed"
+    engine._make_room = lambda needed, *, large: rooms.append(large)
+    rooms = []
+    assert engine.validate_raw(attachment_invoice(2 * 2**20), "ubl").status == "passed"
+    assert rooms == [True, True]  # before parsing, and again once the scenario is known
 
 
 @pytest.mark.parametrize("profile", ["basic", "extended", "en16931"])

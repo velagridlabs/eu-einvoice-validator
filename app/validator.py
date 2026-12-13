@@ -128,6 +128,8 @@ FACTURX_PROFILES: dict[str, str] = {
     "urn:zugferd.de:2p0:basicwl": "BASIC WL",
     "urn:cen.eu:en16931:2017#compliant#urn:zugferd.de:2p0:basic": "BASIC",
     "urn:cen.eu:en16931:2017#conformant#urn:zugferd.de:2p0:extended": "EXTENDED",
+    # French CTC extension (XP Z12-012), built on EXTENDED
+    "urn:cen.eu:en16931:2017#conformant#urn.cpro.gouv.fr:1p0:extended-ctc-fr": "EXTENDED",
     # ZUGFeRD 2.1+ XRECHNUNG profile (XRechnung 2.x and 3.x CIUS URNs)
     "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0": "XRECHNUNG",
 }
@@ -141,8 +143,17 @@ XRECHNUNG_EXTENSION_RE = re.compile(r"#conformant#urn:xeinkauf\.de:kosit:extensi
 # xs:decimal lexical space: "64.", ".5", "+1.00" are all valid.
 DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 KSEF_NO_LINE_TYPES = frozenset({"KOR", "ZAL", "KOR_ZAL", "KOR_ROZ"})
+KSEF_CORRECTION_TYPES = frozenset({"KOR", "KOR_ZAL", "KOR_ROZ"})
 KSEF_SIMPLIFIED_TYPES = frozenset({"UPR"})
 KSEF_RATES = {"1": (Decimal("23"), Decimal("22")), "2": (Decimal("8"), Decimal("7")), "3": (Decimal("5"),)}
+
+
+# AEAT "Validaciones y errores Veri*Factu" 1.2.2, sections 16 and 17: AEAT lets CuotaTotal and ImporteTotal differ from
+# the breakdown by up to 10.00 EUR, and does not compare them at all under these special regimes (REBU margin scheme 03, travel
+# agencies 05, entity groups 06, IPSI/IGIC 08, agencies acting for others 09).
+VF_SUM_TOLERANCE = Decimal("10.00")
+VF_UNSUMMED_REGIMES = frozenset({"03", "05", "06", "08", "09"})
+VF_OSS_REGIME = "17"
 
 
 class DocumentRejected(Exception):
@@ -209,11 +220,16 @@ def ntext(el: Element | None, path: str) -> str | None:
     return text or None
 
 
+# xs:date, the type of UBL, KSeF and Facturae dates: YYYY-MM-DD plus an optional timezone (Z or ±hh:mm up to 14:00).
+XS_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:Z|[+-](?:0\d|1[0-3]):[0-5]\d|[+-]14:00)?", re.ASCII)
+
+
 def parse_iso_date(raw: str | None) -> date | None:
-    if not raw or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+    m = XS_DATE_RE.fullmatch(raw or "")
+    if m is None:
         return None
     try:
-        return date.fromisoformat(raw)
+        return date.fromisoformat(m.group(1))
     except ValueError:
         return None
 
@@ -273,13 +289,15 @@ class Ctx:
         location: str | None = None,
         expected: str | None = None,
         actual: str | None = None,
+        severity: str | None = None,
     ) -> None:
+        """Record an issue. `severity` overrides the rule's own level where an official tolerance applies."""
         rule = RULES_BY_ID[rule_id]
         self.rules_seen.add(rule_id)
         self.issues.append(
             {
                 "rule_id": rule_id,
-                "severity": rule.severity,
+                "severity": severity or rule.severity,
                 "title": rule.title,
                 "message": message or rule.title,
                 "bt": rule.bt,
@@ -572,6 +590,7 @@ def extract_cii(root: Element) -> dict[str, Any]:
                     "net": ntext(item, "ram:SpecifiedLineTradeSettlement/ram:SpecifiedTradeSettlementLineMonetarySummation/ram:LineTotalAmount"),
                     "allow": allow,
                     "charge": charge,
+                    "status": ntext(item, "ram:AssociatedDocumentLineDocument/ram:LineStatusReasonCode"),
                 }
             )
     subtotals = []
@@ -724,6 +743,8 @@ def run_en16931(ctx: Ctx, inv: dict[str, Any], *, lines_required: bool = True, t
         if net is None:
             line_sum_ok = False
             continue
+        if tier == "EXTENDED" and ln.get("status") in ("GROUP", "INFORMATION"):
+            continue  # Factur-X sub-lines: the amount is already in the DETAIL lines, or only informative
         line_sum += net
         if qty is not None and price is not None and base_qty != 0:
             computed = q2(qty * price / base_qty + sum((c for c in charges if c is not None), Decimal("0"))
@@ -859,10 +880,12 @@ def run_ksef(ctx: Ctx, root: Element) -> dict[str, Any]:
     _required(ctx, "BR-06", ltext(p1, "Nazwa"), "Podmiot1/DaneIdentyfikacyjne/Nazwa")
     if kind not in KSEF_SIMPLIFIED_TYPES:  # art. 106e ust. 5 pkt 3: simplified invoices (UPR) need no buyer name
         _required(ctx, "BR-07", ltext(p2, "Nazwa"), "Podmiot2/DaneIdentyfikacyjne/Nazwa")
-    ctx.check("KSEF-NIP-01", nip_is_valid(seller_nip), f"Seller NIP '{seller_nip or ''}' fails the mod-11 checksum",
+    # An error, unlike IBAN / VAT ID checksums: the KSeF production system itself verifies the NIP checksum
+    # (CIRFMF/ksef-docs, faktury/weryfikacja-faktury.md, "Walidacja numeru NIP"; its test environment does not).
+    ctx.check("KSEF-NIP-01", nip_is_valid(seller_nip), f"Seller NIP '{seller_nip or ''}' fails the mod-11 checksum, which KSeF production verifies",
               location="Podmiot1/DaneIdentyfikacyjne/NIP", actual=seller_nip)
     if buyer_nip:
-        ctx.check("KSEF-NIP-02", nip_is_valid(buyer_nip), f"Buyer NIP '{buyer_nip}' fails the mod-11 checksum",
+        ctx.check("KSEF-NIP-02", nip_is_valid(buyer_nip), f"Buyer NIP '{buyer_nip}' fails the mod-11 checksum, which KSeF production verifies",
                   location="Podmiot2/DaneIdentyfikacyjne/NIP", actual=buyer_nip)
     currency, p_1, p_2, p_15_raw = ltext(fa, "KodWaluty"), ltext(fa, "P_1"), ltext(fa, "P_2"), ltext(fa, "P_15")
     missing = [n for n, v in (("KodWaluty", currency), ("P_1", p_1), ("P_2", p_2), ("P_15", p_15_raw)) if not v]
@@ -915,6 +938,16 @@ def run_ksef(ctx: Ctx, root: Element) -> dict[str, Any]:
         computed = sum(nets.values(), Decimal("0")) + sum(vats.values(), Decimal("0"))
         parts = " + ".join([f"P_13_{k}" for k in nets] + [f"P_14_{k}" for k in vats])
         ctx.money_eq("KSEF-SUM-01", p_15, computed, "Fa/P_15", parts)
+    elif p_15 is not None and not (nets or vats) and kind in KSEF_CORRECTION_TYPES:
+        # P_15 of a correction is the change in the amount due. Every sale has a P_13 bucket (exempt, 0 %, reverse charge
+        # and margin ones too), so a change without any bucket has no basis. Only a KOR may lack them legitimately: it
+        # can correct a simplified invoice (UPR), which has none.
+        if p_15 == 0:
+            ctx.check("KSEF-SUM-01", True)
+        else:
+            ctx.add("KSEF-SUM-01", f"P_15 of this {kind} correction is {fmt(p_15)}, but it has no P_13_x / P_14_x amounts "
+                    "that explain the change", location="Fa/P_15", expected="0.00, or the corrected P_13_x / P_14_x amounts",
+                    actual=fmt(p_15), severity="warning" if kind == "KOR" else None)
 
     for rb in lpath(fa, "Platnosc").iter() if lpath(fa, "Platnosc") is not None else []:
         if local(rb.tag) in ("RachunekBankowy", "RachunekBankowyFaktora"):
@@ -1007,8 +1040,23 @@ def run_facturae(ctx: Ctx, root: Element) -> dict[str, Any]:
         ctx.money_eq("ES-SUM-01", outputs, tax_sum + surcharge_sum, "TotalTaxOutputs",
                      "Σ TaxesOutputs amounts" + (f" + Σ equivalence surcharge {fmt(surcharge_sum)}" if surcharge_sum else ""))
     if before is not None and outputs is not None and total is not None:
-        ctx.money_eq("ES-SUM-01", total, before + outputs - withheld, "InvoiceTotal",
-                     "TotalGrossAmountBeforeTaxes + TotalTaxOutputs − TotalTaxesWithheld")
+        computed = before + outputs - withheld
+        outstanding = ctx.dec(ltext(totals, "TotalOutstandingAmount"), "InvoiceTotals/TotalOutstandingAmount")
+        on_account = ctx.dec(ltext(totals, "TotalPaymentsOnAccount"), "InvoiceTotals/TotalPaymentsOnAccount") or Decimal("0")
+        subsidies = sum((ctx.dec(ltext(s, "SubsidyAmount"), "Subsidy/SubsidyAmount") or Decimal("0")
+                         for s in lchildren(lchild(totals, "Subsidies"), "Subsidy")), Decimal("0"))
+        formula = "TotalGrossAmountBeforeTaxes + TotalTaxOutputs − TotalTaxesWithheld"
+        # TotalPaymentsOnAccount may or may not already contain the subsidies.
+        due = (computed - on_account, computed - on_account - subsidies)
+        if (withheld and abs(total - before - outputs) <= TOLERANCE and outstanding is not None
+                and min(abs(outstanding - d) for d in due) <= TOLERANCE):
+            # Some generators leave the withholding (IRPF) out of InvoiceTotal and deduct it only from the amount due.
+            # The amount to pay is right; only the split differs from the schema's definition of InvoiceTotal.
+            ctx.add("ES-SUM-01", f"InvoiceTotal is {fmt(total)} but {formula} = {fmt(computed)}. The withholding of "
+                    f"{fmt(withheld)} is deducted only in TotalOutstandingAmount ({fmt(outstanding)}), so the amount due is right",
+                    location="InvoiceTotal", expected=fmt(computed), actual=fmt(total), severity="warning")
+        else:
+            ctx.money_eq("ES-SUM-01", total, computed, "InvoiceTotal", formula)
     for acct in root.iter():
         if local(acct.tag) == "AccountToBeCredited":
             check_iban_bic(ctx, ltext(acct, "IBAN"), ltext(acct, "BIC"), "AccountToBeCredited/IBAN", "AccountToBeCredited/BIC",
@@ -1051,6 +1099,36 @@ def check_verifactu_huella(ctx: Ctx, record: Element, idf: Element | None, huell
               location="Huella", expected=expected, actual=upper)
 
 
+def check_verifactu_sums(ctx: Ctx, regimes: set[str], cuota_total: Decimal | None, cuota_sum: Decimal,
+                         importe_total: Decimal | None, importe_sum: Decimal) -> None:
+    """ES-SUM-01 with AEAT's own scope. Stricter than AEAT on the amount: totals must match to the cent, and the message
+    says when AEAT's margin would let the record through."""
+    if unsummed := sorted(regimes & VF_UNSUMMED_REGIMES):
+        ctx.info.append(f"CuotaTotal and ImporteTotal not compared with the breakdown: AEAT excludes ClaveRegimen "
+                        f"{', '.join(unsummed)} (special regime) from this check.")
+        return
+    # One-stop-shop sales (regime 17): the destination country's VAT is in both totals, but a non-subject line may not
+    # carry a CuotaRepercutida, so the breakdown cannot show it. AEAT accepts the record with a notice.
+    oss_vat = (cuota_total - cuota_sum if VF_OSS_REGIME in regimes and cuota_total is not None and importe_total is not None
+               and cuota_total - cuota_sum == importe_total - importe_sum else None)
+    for label, stated, computed, formula in (
+            ("CuotaTotal", cuota_total, cuota_sum, "Σ CuotaRepercutida + Σ CuotaRecargoEquivalencia"),
+            ("ImporteTotal", importe_total, importe_sum, "Σ bases + Σ cuotas")):
+        if stated is None:
+            continue
+        diff = abs(stated - computed)
+        if diff <= TOLERANCE:
+            ctx.check("ES-SUM-01", True)
+            continue
+        message, severity = f"{label} is {fmt(stated)} but {formula} = {fmt(computed)} (off by {fmt(diff)})", None
+        if oss_vat is not None:
+            message, severity = (f"{message}; both totals include the same {fmt(oss_vat)} of destination-country VAT (one-stop "
+                                 "shop, ClaveRegimen 17). AEAT accepts such a record with a notice"), "warning"
+        elif diff <= VF_SUM_TOLERANCE:
+            message += ". AEAT tolerates differences up to 10.00, but the record does not add up"
+        ctx.add("ES-SUM-01", message, location=label, expected=fmt(computed), actual=fmt(stated), severity=severity)
+
+
 def run_verifactu(ctx: Ctx, record: Element) -> dict[str, Any]:
     idf = lchild(record, "IDFactura")
     issuer, number, issued = ltext(idf, "IDEmisorFactura"), ltext(idf, "NumSerieFactura"), ltext(idf, "FechaExpedicionFactura")
@@ -1074,13 +1152,17 @@ def run_verifactu(ctx: Ctx, record: Element) -> dict[str, Any]:
                   location="IDFactura/FechaExpedicionFactura", expected="DD-MM-YYYY", actual=issued)
     base_sum = cuota_sum = Decimal("0")
     sums_ok = True
+    regimes: set[str] = set()
     for idx, det in enumerate(lchildren(desglose, "DetalleDesglose"), start=1):
         rate = ctx.dec(ltext(det, "TipoImpositivo"), f"DetalleDesglose[{idx}]/TipoImpositivo")
         base = ctx.dec(ltext(det, "BaseImponibleOimporteNoSujeto"), f"DetalleDesglose[{idx}]/BaseImponibleOimporteNoSujeto")
         cuota = ctx.dec(ltext(det, "CuotaRepercutida"), f"DetalleDesglose[{idx}]/CuotaRepercutida")
         # Recargo de equivalencia is part of CuotaTotal and ImporteTotal.
         recargo = ctx.dec(ltext(det, "CuotaRecargoEquivalencia"), f"DetalleDesglose[{idx}]/CuotaRecargoEquivalencia")
-        _check_es_tax(ctx, base, rate, cuota, f"DetalleDesglose[{idx}]/CuotaRepercutida")
+        regimes.add(ltext(det, "ClaveRegimen") or "")
+        # Entity groups (regime 06) are taxed on the cost base (AEAT section 15.7).
+        at_cost = ctx.dec(ltext(det, "BaseImponibleACoste"), f"DetalleDesglose[{idx}]/BaseImponibleACoste")
+        _check_es_tax(ctx, base if at_cost is None else at_cost, rate, cuota, f"DetalleDesglose[{idx}]/CuotaRepercutida")
         if base is None:
             sums_ok = False
         else:
@@ -1088,10 +1170,8 @@ def run_verifactu(ctx: Ctx, record: Element) -> dict[str, Any]:
         cuota_sum += (cuota or Decimal("0")) + (recargo or Decimal("0"))
     cuota_total = ctx.dec(ltext(record, "CuotaTotal"), "CuotaTotal")
     importe_total = ctx.dec(ltext(record, "ImporteTotal"), "ImporteTotal")
-    if sums_ok and cuota_total is not None:
-        ctx.money_eq("ES-SUM-01", cuota_total, cuota_sum, "CuotaTotal", "Σ CuotaRepercutida + Σ CuotaRecargoEquivalencia")
-    if sums_ok and importe_total is not None:
-        ctx.money_eq("ES-SUM-01", importe_total, base_sum + cuota_sum, "ImporteTotal", "Σ bases + Σ cuotas")
+    if sums_ok:
+        check_verifactu_sums(ctx, regimes, cuota_total, cuota_sum, importe_total, base_sum + cuota_sum)
     huella = ltext(record, "Huella")
     if ctx.check("VF-HASH-01", bool(huella and re.fullmatch(r"[0-9A-Fa-f]{64}", huella)),
                  "Huella is missing or not a 64-character SHA-256 hex digest", location="Huella", actual=huella):
@@ -1107,7 +1187,8 @@ def _base_result(started: float) -> dict[str, Any]:
     return {
         "valid": False, "score": 0, "status": "FAIL", "detected_profile": None, "profile_key": None,
         "format_family": None, "summary": "", "checks_passed": 0, "passed_rules": [], "errors": [], "warnings": [], "info": [],
-        "document": None, "official_validation": None, "verdict_source": None, "elapsed_ms": 0.0,
+        "identifier_warnings": None, "document": None, "official_validation": None, "verdict_source": None,
+        "elapsed_ms": 0.0,
     }
 
 
@@ -1281,9 +1362,29 @@ def _validate_tree(root: Element, profile: str, started: float,
         passed_rules=sorted(ctx.rules_passed - {i["rule_id"] for i in issues}),
         errors=errors,
         warnings=warnings,
+        identifier_warnings=identifier_warnings(warnings, valid=not errors),
         info=ctx.info,
     )
     return _finish(result, started)
+
+
+# Format and check-digit tests the official XSD / Schematron do not contain. They only ever warn, and the report says so
+# in one place, so a WARN over a mistyped IBAN cannot be read as a rejected invoice.
+IDENTIFIER_CHECKS = {
+    "IBAN-MOD97": "IBAN", "IBAN-FMT-01": "IBAN", "BIC-FMT-01": "BIC", "VAT-FMT-01": "VAT ID",
+    "ES-NIF-01": "seller NIF", "ES-NIF-02": "buyer NIF", "FX-SIRET-01": "SIREN/SIRET", "XR-LEITWEG-01": "Leitweg-ID",
+}
+
+
+def identifier_warnings(warnings: list[dict[str, Any]], *, valid: bool) -> dict[str, Any] | None:
+    hits = [w["rule_id"] for w in warnings if w["rule_id"] in IDENTIFIER_CHECKS]
+    if not hits:
+        return None
+    names = list(dict.fromkeys(IDENTIFIER_CHECKS[rid] for rid in hits))
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    note = (f"Not a rejection: check the {listed} for typos. Official validation does not test this."
+            if valid else f"The {listed} warning is not why this invoice fails. Fix the errors first, then check for typos.")
+    return {"rule_ids": list(dict.fromkeys(hits)), "identifiers": names, "count": len(hits), "affects_valid": False, "note": note}
 
 
 # Hand-written defects that stay errors next to the official Schematron: CII dates are plain strings to the

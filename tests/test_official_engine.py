@@ -59,10 +59,11 @@ def test_manifest_lists_every_bundled_file_with_matching_hash():
 
 def test_no_bundled_artefact_points_at_the_network():
     for path in SCHEMAS.rglob("*"):
-        if path.suffix in (".xsd", ".xsl", ".xml"):
+        if path.suffix in (".xsd", ".xsl", ".xslt", ".xml"):
             text = path.read_text(encoding="utf-8-sig", errors="replace")
             assert not re.search(r'schemaLocation="(https?|ftp):', text), path
             assert not re.search(r'<xsl:(import|include)[^>]+href="(https?|ftp):', text), path
+            assert not re.search(r"""(document|doc|unparsed-text)\(\s*(['"]|&apos;|&quot;)(https?|ftp|file):""", text), path
 
 
 def test_engine_loads_all_artefacts_and_reports_versions(client):
@@ -71,7 +72,7 @@ def test_engine_loads_all_artefacts_and_reports_versions(client):
     assert len(engine.rule_ids()) > 600  # CEN UBL + CII + XRechnung Schematron asserts
     body = client.get("/api/v1/health").json()
     eng = body["validation_engine"]
-    assert eng["status"] == "ok" and eng["bundle_version"] == "2026-12-11" and eng["bundle_intact"] is True
+    assert eng["status"] == "ok" and eng["bundle_version"] == "2026-12-12" and eng["bundle_intact"] is True
     assert eng["versions"]["saxonche"] and eng["versions"]["libxml2"] and eng["versions"]["lxml"]
     assert eng["profiles"]["en16931"].endswith("1.3.16")
 
@@ -139,13 +140,6 @@ def test_peppol_customization_uses_cen_core_scenario():
                                   "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0")
     ov = run(xml)["official_validation"]
     assert ov["scenario"] == "EN16931 core (UBL Invoice)" and ov["scenario_source"] == "velagrid-fallback"
-
-
-def test_facturx_minimum_profile_gets_xsd_only():
-    xml = FACTURX_VALID.replace("<ram:ID>urn:cen.eu:en16931:2017</ram:ID>", "<ram:ID>urn:factur-x.eu:1p0:minimum</ram:ID>")
-    ov = run(xml)["official_validation"]
-    assert ov["scenario"].startswith("Factur-X / ZUGFeRD MINIMUM or BASIC WL") and ov["schematron_run"] is False
-    assert [a["kind"] for a in ov["artefacts"]] == ["xsd"]
 
 
 def test_schematron_issue_carries_rule_id_xpath_line_and_source():

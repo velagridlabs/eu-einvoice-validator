@@ -4,6 +4,7 @@
   {% set issues = result.errors + result.warnings %}
   {% set ov = result.official_validation %}
   {% if ov and ov.scenario %}<p class="official-src mono">{{ ov.scenario }} · Official {{ 'XSD/Schematron' if ov.schematron_run else 'XSD' }} {{ ov.status }} · <strong class="overall overall-{{ result.status | lower }}">Overall {{ result.status }}</strong></p>{% endif %}
+  {% if result.identifier_warnings %}<p class="id-note">{{ result.identifier_warnings.note }}</p>{% endif %}
   {% if issues %}
   <ul class="diag-list">
     {% for issue in issues %}
@@ -36,7 +37,7 @@ data-target="sb-{{ id }}" data-score="{{ result.score }}" data-status="{{ result
     <div class="hero-copy">
       <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>EN 16931 · 2026 mandates</p>
       <h1>Validate EU <span class="nowrap">e-invoices</span> before they bounce</h1>
-      <p class="lede">Official CEN &amp; XRechnung Schematron, KSeF &amp; Veri*factu XSDs — VAT to the cent.</p>
+      <p class="lede">Official CEN, XRechnung &amp; Factur-X Schematron, KSeF &amp; Veri*factu XSDs. VAT to the cent.</p>
 
       <form class="validator card" id="validator-form" action="/validate" method="post" enctype="multipart/form-data">
         <input type="hidden" name="profile" value="auto">

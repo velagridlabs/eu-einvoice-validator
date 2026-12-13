@@ -5,13 +5,14 @@ Bundle: ``app/schemas/`` (pinned, hashed in ``SCHEMA_MANIFEST.json``; rebuild wi
 * **XSD** — lxml / libxml2 ``XMLSchema``. Schemas are loaded from the bundle only: every ``schemaLocation`` is a
   relative path (enforced by a test), the schema parser has ``no_network=True`` and a resolver that refuses any
   non-bundle URL, and ``xsi:schemaLocation`` hints inside invoices are never followed.
-* **Schematron** — the officially compiled SchXslt XSLT 2.0 stylesheets (CEN EN 16931 1.3.16, XRechnung 3.0.2
-  Schematron 2.6.0) are run by Saxon-HE (``saxonche``). Saxon receives a re-serialised copy of a tree that
+* **Schematron** — the officially compiled XSLT 2.0 stylesheets (CEN EN 16931 1.3.16, XRechnung 3.0.2 Schematron
+  2.6.0, Factur-X 1.10.0 per profile) are run by Saxon-HE (``saxonche``). Saxon receives a re-serialised copy of a tree that
   defusedxml *and* a hardened lxml parser already accepted, so it never sees a DTD, an entity or an XInclude.
 * **Scenario selection** mirrors the KoSIT Validator: the bundled ``scenarios.xml`` is read at start-up, its
   ``<match>`` XPath picks the scenario, and its ``customLevel`` severity overrides are applied. UBL / CII documents
-  that no KoSIT scenario matches (Peppol BIS, Factur-X / ZUGFeRD profile URNs) get the CEN EN 16931 core scenario;
-  Factur-X MINIMUM / BASIC WL (not EN 16931-compliant profiles) get the CII D16B XSD only.
+  that no KoSIT scenario matches get the XSD and Schematron of their Factur-X / ZUGFeRD profile (MINIMUM, BASIC WL,
+  BASIC, EXTENDED; published by FeRD / FNFE-MPE) or else the CEN EN 16931 core scenario (Peppol BIS and others). The
+  Factur-X EN 16931 profile uses the plain EN 16931 URN, so KoSIT's EN 16931 scenario judges it.
 
 Verdict model: XSD violations and Schematron ``fatal`` / ``error`` asserts are errors; ``warning`` asserts are
 warnings; ``information`` asserts are dropped (as in KoSIT's report). Every issue carries the official rule ID,
@@ -21,17 +22,17 @@ the artefact that raised it, an XPath and, where the node exists in the uploaded
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from lxml import etree
 
@@ -64,12 +65,16 @@ PREFIXES = {
     "urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100": "udt",
     "urn:un:unece:uncefact:data:standard:QualifiedDataType:100": "qdt",
 }
-FACTURX_NON_EN16931 = re.compile(r"(factur-x\.eu:1p0|zugferd\.de:2p0):(minimum|basicwl)\s*$")
+# Profile part of a Factur-X / ZUGFeRD guideline URN (BT-24), old ZUGFeRD 2.0 and colon-separated spellings included.
+# The French CTC extension (XP Z12-012) builds on EXTENDED and is checked against it.
+FACTURX_URN = re.compile(r"(?:factur-x\.eu|zugferd\.de|cpro\.gouv\.fr):[12]p0:(minimum|basicwl|basic|extended)(-ctc-fr)?$", re.I)
 # libxml2 schema-validity error types that mean "value not allowed by the type / code list" (rule XSD-02).
 XSD_VALUE_ERRORS = re.compile(r"ENUMERATION|DATATYPE|PATTERN|FACET|LENGTH|MININCLUSIVE|MAXINCLUSIVE|MINEXCLUSIVE|"
                               r"MAXEXCLUSIVE|TOTALDIGITS|FRACTIONDIGITS|VALUE_VALID|CVC_TYPE_3_1_2")
 MAX_ISSUES_PER_ARTEFACT = 200
 LOCATION_STEP = re.compile(r"Q\{([^}]*)\}([^\[/]+)(?:\[(\d+)\])?|@(?:Q\{([^}]*)\})?([\w.-]+)")
+# The Factur-X stylesheets write locations as /*:Name[namespace-uri()='ns'][1]/@attr: same steps, other spelling.
+SKELETON_STEP = re.compile(r"\*:([\w.-]+)\[namespace-uri\(\)='([^']*)'\]")
 
 
 class OfficialEngineError(RuntimeError):
@@ -130,7 +135,7 @@ class Artefact:
 @dataclass(frozen=True)
 class Scenario:
     name: str
-    source: str  # "kosit" | "velagrid-fallback"
+    source: str  # "kosit" | "ferd" | "velagrid" | "velagrid-fallback"
     namespaces: tuple[tuple[str, str], ...] = ()
     match: str | None = None
     xsd: Artefact | None = None
@@ -186,6 +191,35 @@ CEN_UBL = Artefact("schematron", "Schematron rules for EN16931 (UBL)", "kosit-xr
 CEN_CII = Artefact("schematron", "Schematron rules for EN16931 (CII)", "kosit-xrechnung/resources/cii/16b/xsl/EN16931-CII-validation.xsl", "CEN EN 16931 validation artefacts 1.3.16")
 
 
+def _facturx_scenario(name: str, folder: str) -> Scenario:
+    version = f"Factur-X {FACTURX_VERSION} {name}"
+    return Scenario(
+        f"Factur-X / ZUGFeRD {name}", "ferd",
+        xsd=Artefact("xsd", f"Factur-X XML Schema, profile {name}", f"factur-x/{folder}/Factur-X_{folder.replace('-', '')}.xsd", version),
+        schematrons=(Artefact("schematron", f"Factur-X Schematron rules, profile {name}", f"factur-x/{folder}/FACTUR-X_{folder}.xslt", version),))
+
+
+FACTURX_VERSION = "1.10.0"
+FACTURX_SCENARIOS = {"minimum": _facturx_scenario("MINIMUM", "MINIMUM"), "basicwl": _facturx_scenario("BASIC WL", "BASIC-WL"),
+                     "basic": _facturx_scenario("BASIC", "BASIC"), "extended": _facturx_scenario("EXTENDED", "EXTENDED")}
+
+
+FACTURX_SHEETS = frozenset(art.location for sc in FACTURX_SCENARIOS.values() for art in sc.schematrons)
+FACTURX_EXTENDED = FACTURX_SCENARIOS["extended"].schematrons[0].location
+LARGE_DOCUMENT_TAGS = 15_000  # about 440 CII or 580 UBL lines
+# Imports the official stylesheet unchanged and replaces only how it writes a finding's location: same text, but the
+# position comes from xsl:number (cached by Saxon) instead of counting all preceding siblings again for every finding,
+# which takes quadratic time on an invoice that breaks a rule on every line.
+FACTURX_WRAPPER = """<xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:import href="{}"/>
+<xsl:template match="*" mode="schematron-get-full-path">
+<xsl:apply-templates mode="schematron-get-full-path" select="parent::*"/>
+<xsl:variable name="position"><xsl:number/></xsl:variable>
+<xsl:value-of select="concat('/*:', local-name(), '[namespace-uri()=''', namespace-uri(), '''][', $position, ']')"/>
+</xsl:template>
+</xsl:stylesheet>"""
+
+
 def fallback_scenario(root: etree._Element) -> Scenario | None:
     ns = etree.QName(root).namespace
     if ns in UBL_XSD:
@@ -193,9 +227,11 @@ def fallback_scenario(root: etree._Element) -> Scenario | None:
         return Scenario(f"EN16931 core (UBL {kind})", "velagrid-fallback", xsd=UBL_XSD[ns], schematrons=(CEN_UBL,))
     if ns == NS_CII:
         guideline = root.findtext(f"{{{NS_CII}}}ExchangedDocumentContext/{{{PREFIXES_REV['ram']}}}GuidelineSpecifiedDocumentContextParameter/{{{PREFIXES_REV['ram']}}}ID") or ""
-        if FACTURX_NON_EN16931.search(guideline.strip()):
-            return Scenario("Factur-X / ZUGFeRD MINIMUM or BASIC WL (CII D16B XSD only; not an EN 16931 profile)",
-                            "velagrid-fallback", xsd=CII_XSD)
+        if m := FACTURX_URN.search(guideline.strip()):
+            scenario = FACTURX_SCENARIOS[m.group(1).lower()]
+            if m.group(2):
+                return replace(scenario, name=f"{scenario.name}; the extra EXTENDED-CTC-FR rules (XP Z12-012) are not run")
+            return scenario
         return Scenario("EN16931 core (CII)", "velagrid-fallback", xsd=CII_XSD, schematrons=(CEN_CII,))
     return None
 
@@ -290,9 +326,9 @@ def _pretty_step(ns: str | None, name: str, idx: str | None) -> str:
 
 
 def resolve_location(root: etree._Element, location: str) -> tuple[str, int | None]:
-    """Turn a SchXslt location (/Q{ns}Name[1]/...) into a prefixed XPath and the node's source line."""
+    """Turn a SchXslt (/Q{ns}Name[1]/...) or Factur-X location into a prefixed XPath and the node's source line."""
     steps, node, line = [], None, None
-    for m in LOCATION_STEP.finditer(location or ""):
+    for m in LOCATION_STEP.finditer(SKELETON_STEP.sub(r"Q{\2}\1", location or "")):
         if m.group(5):  # attribute step
             steps.append("@" + m.group(5))
             continue
@@ -355,7 +391,8 @@ class OfficialEngine:
                 self._xslt = self._saxon.new_xslt30_processor()
                 self.load_catalogue()
                 for art in self._all_schematrons():
-                    self._sheet(art.location)
+                    if art.location not in FACTURX_SHEETS:  # those compile on first use, see _make_room
+                        self._sheet(art.location)
                 for loc in self._all_xsd_locations():
                     self._schema(loc)
             except Exception as exc:  # pragma: no cover - exercised only when the bundle or saxonche is broken
@@ -391,7 +428,7 @@ class OfficialEngine:
 
     def _all_schematrons(self) -> list[Artefact]:
         seen: dict[str, Artefact] = {CEN_UBL.location: CEN_UBL, CEN_CII.location: CEN_CII}
-        for sc in self._scenarios:
+        for sc in (*self._scenarios, *FACTURX_SCENARIOS.values()):
             for art in sc.schematrons:
                 seen.setdefault(art.location, art)
         return list(seen.values())
@@ -401,7 +438,7 @@ class OfficialEngine:
         locs |= {f"ksef/schemat_FA({v})_v1-0E.xsd" for v in ("2", "3")}
         locs |= {loc for _v, loc in NS_FACTURAE.values()}
         locs |= {"verifactu/SuministroLR.xsd", "verifactu/SuministroInformacion.xsd"}
-        locs |= {sc.xsd.location for sc in self._scenarios if sc.xsd}
+        locs |= {sc.xsd.location for sc in (*self._scenarios, *FACTURX_SCENARIOS.values()) if sc.xsd}
         return sorted(locs)
 
     def _schema(self, location: str) -> etree.XMLSchema:
@@ -413,10 +450,43 @@ class OfficialEngine:
             self._xsd[location] = schema
         return schema
 
+    def _make_room(self, needed: set[str], *, large: bool) -> None:
+        """Drop compiled stylesheets that would not fit into ENGINE_HEAP_MB beside the `needed` ones.
+
+        Measured minimum heaps (README, "Memory & CPU limits"): the KoSIT / CEN set with one small Factur-X profile runs
+        a 2,500-line invoice in 128 MiB, but with EXTENDED on top even a two-line one needs 176 MiB. So EXTENDED shares
+        the heap with the CII rules only, and a large Factur-X document runs alone: near the cap Saxon collects garbage
+        so often that a 2 s document can miss the 10 s budget. Dropped stylesheets compile again when a document needs
+        them (README has the times)."""
+        small = FACTURX_SHEETS - {FACTURX_EXTENDED}
+        if large and needed & FACTURX_SHEETS:
+            drop = set(self._sheets)
+        elif FACTURX_EXTENDED in needed:
+            drop = {loc for loc in self._sheets if loc in small or "/ubl/" in loc or "-UBL-" in loc}
+        else:
+            drop = {FACTURX_EXTENDED} if large or any(loc in small or "UBL" in loc for loc in needed) else set()
+            if needed & small:
+                drop |= small
+        for location in drop - needed:
+            self._sheets.pop(location, None)
+
+    def compile_facturx(self) -> int:
+        """Compile every Factur-X stylesheet once (build-time check that the bundle is complete and fits the heap)."""
+        with self._lock:
+            if not self.load():
+                raise OfficialEngineError(self._error)
+            for location in sorted(FACTURX_SHEETS):
+                self._make_room({location}, large=False)
+                self._sheet(location)
+            return len(FACTURX_SHEETS)
+
     def _sheet(self, location: str):
         sheet = self._sheets.get(location)
         if sheet is None:
-            sheet = self._xslt.compile_stylesheet(stylesheet_file=str(SCHEMAS_DIR / location))
+            path = SCHEMAS_DIR / location
+            sheet = (self._xslt.compile_stylesheet(stylesheet_text=FACTURX_WRAPPER.format(path.as_uri()))
+                     if location in FACTURX_SHEETS else self._xslt.compile_stylesheet(stylesheet_file=str(path)))
+            sheet.set_property("!indent", "no")
             self._sheets[location] = sheet
         return sheet
 
@@ -488,13 +558,18 @@ class OfficialEngine:
         return report
 
     def _validate(self, root: etree._Element, family: str) -> OfficialReport:
-        xdm = None
+        xdm, large = None, False
         if family in ("ubl", "cii"):
             # One Saxon tree per document, shared by scenario matching and every Schematron (T-052: was one per step).
             serialized = etree.tostring(root, encoding="unicode")
+            large = serialized.count("<") > LARGE_DOCUMENT_TAGS
+            fallback = fallback_scenario(root)
+            if large:  # before parsing: the tree must not land on top of the previous document's stylesheets
+                profile = fallback.schematrons if fallback and fallback.source == "ferd" else ()
+                self._make_room({art.location for art in profile}, large=True)
             xdm = self._saxon.parse_xml(xml_text=serialized)
             del serialized
-            scenario = self._match_kosit(xdm) or fallback_scenario(root)
+            scenario = self._match_kosit(xdm) or fallback
             node = root
         else:
             found = national_scenario(root)
@@ -511,6 +586,7 @@ class OfficialEngine:
             report.artefacts.append(scenario.xsd.to_dict())
             report.xsd_valid = self._run_xsd(scenario, node, report)
         if scenario.schematrons and report.xsd_valid is not False:
+            self._make_room({art.location for art in scenario.schematrons}, large=large)
             for art in scenario.schematrons:
                 report.artefacts.append(art.to_dict())
                 evaluated |= self._artefact_ids.get(art.location, frozenset())
@@ -555,15 +631,25 @@ class OfficialEngine:
     def _run_schematron(self, art: Artefact, xdm: Any, root: etree._Element, levels: dict[str, str],
                         report: OfficialReport) -> None:
         sheet = self._sheet(art.location)
-        svrl = sheet.transform_to_string(xdm_node=xdm)
-        if svrl is None:
-            raise OfficialEngineError(f"{art.name} produced no SVRL")
-        data = svrl.encode("utf-8")
-        del svrl
-        # Streamed, not parsed into a tree: an invoice that breaks rules on every line yields 10-20 MB of SVRL (T-052).
-        # Errors and warnings are capped separately, so a repeated warning can never hide a later error.
+        # The report of an invoice that breaks rules on every line is 10-40 MB of SVRL. Saxon writes it to an unnamed file
+        # (RAM in the container: /tmp is a tmpfs) that is gone when the process ends, however it ends. As a Python string
+        # it would take up to 74 MiB, because one "Σ" makes every character 2 bytes, plus an encoded copy for the parser.
+        with tempfile.TemporaryFile() as svrl:
+            try:
+                sheet.transform_to_file(xdm_node=xdm, output_file=f"/proc/self/fd/{svrl.fileno()}")
+                if not os.fstat(svrl.fileno()).st_size:
+                    raise OfficialEngineError(f"{art.name} produced no SVRL")
+                self._collect_findings(svrl, art, root, levels, report)
+            finally:
+                svrl.truncate(0)  # Saxon closes its own handle only at its next garbage collection
+
+    @staticmethod
+    def _collect_findings(svrl: IO[bytes], art: Artefact, root: etree._Element, levels: dict[str, str],
+                          report: OfficialReport) -> None:
+        # Streamed, not parsed into a tree (T-052). Errors and warnings are capped separately, so a repeated warning can
+        # never hide a later error.
         kept = {"error": 0, "warning": 0}
-        for _event, fa in etree.iterparse(io.BytesIO(data), events=("end",), tag=SVRL_FINDINGS, resolve_entities=False,
+        for _event, fa in etree.iterparse(svrl, events=("end",), tag=SVRL_FINDINGS, resolve_entities=False,
                                           no_network=True, load_dtd=False, huge_tree=False):
             rid = fa.get("id") or "SCH"
             flag = (fa.get("flag") or fa.get("role") or "error").lower()
@@ -588,20 +674,23 @@ def _title(text: str, rid: str) -> str:
 
 
 SVRL_FINDINGS = (f"{{{NS_SVRL}}}failed-assert", f"{{{NS_SVRL}}}successful-report")
-SVRL_ASSERT = re.compile(r"<svrl:failed-assert\b([^>]*)>.*?<svrl:text>(.*?)</svrl:text>", re.S)
+# [^>]* would stop at a ">" inside the test expression, so quoted attribute values are skipped as units.
+SVRL_ASSERT = re.compile(r'<svrl:(?:failed-assert|successful-report)\b((?:[^>"]|"[^"]*")*)>(.*?)<svrl:text>(.*?)</svrl:text>', re.S)
 ATTR = re.compile(r'(\w+)="([^"]*)"')
+XSL_ATTR = re.compile(r'<xsl:attribute name="(id|flag)">([^<]*)</xsl:attribute>')
 
 
 def parse_catalogue(path: Path, art: Artefact) -> dict[str, dict[str, str]]:
-    """Rule ID -> {flag, text, artefact} read from a compiled SchXslt stylesheet."""
+    """Rule ID -> {flag, text, artefact} read from a compiled stylesheet (SchXslt writes id/flag as literal
+    attributes, the Factur-X stylesheets as xsl:attribute)."""
     out: dict[str, dict[str, str]] = {}
     text = path.read_text(encoding="utf-8")
     for m in SVRL_ASSERT.finditer(text):
-        attrs = dict(ATTR.findall(m.group(1)))
+        attrs = dict(ATTR.findall(m.group(1))) | dict(XSL_ATTR.findall(m.group(2)))
         rid = attrs.get("id")
         if not rid or rid in out:
             continue
-        msg = re.sub(r"<[^>]+>", "", m.group(2))
+        msg = re.sub(r"<[^>]+>", "", m.group(3))
         msg = msg.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
         out[rid] = {"flag": attrs.get("flag", "error"), "text": " ".join(msg.split()), "artefact": art.location,
                     "artefact_name": art.name, "version": art.version}

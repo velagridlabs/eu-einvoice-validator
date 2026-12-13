@@ -47,6 +47,7 @@ class ValidationResult(BaseModel):
     passed_rules: list[str]
     errors: list[Issue]
     warnings: list[Issue]
+    identifier_warnings: dict | None = None  # IBAN / BIC / VAT ID / NIF / SIRET checks: they never change `valid`
     info: list[str]
     document: dict | None
     official_validation: dict | None = None

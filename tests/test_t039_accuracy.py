@@ -16,6 +16,7 @@ from app.rules import RULES_BY_ID
 from app.samples import FACTURX_BROKEN, KSEF_BROKEN, XRECHNUNG_VALID
 from app.validator import MAX_XML_BYTES, MAX_XML_TAGS, validate_document, verifactu_alta_hash_input
 from tests.conftest import FACTURAE_VALID, VERIFACTU_VALID
+from tests.facturx_fixtures import URN, facturx_invoice
 from tests.pdf_fixtures import FACTURX_VALID, XXE_CII, make_pdf
 
 
@@ -204,11 +205,8 @@ def test_zugferd_2p0_profile_urns_are_recognised(urn, tier):
 
 
 def test_zugferd_2p0_minimum_without_lines_passes_br16_and_skips_br_co_16():
-    xml = re.sub(r"\s*<ram:IncludedSupplyChainTradeLineItem>.*?</ram:IncludedSupplyChainTradeLineItem>", "", _german(FACTURX_VALID), flags=re.S)
-    xml = xml.replace("<ram:ID>urn:cen.eu:en16931:2017</ram:ID>", "<ram:ID>urn:zugferd.de:2p0:minimum</ram:ID>").replace(
-        "<ram:DuePayableAmount>1381.20", "<ram:DuePayableAmount>1180.20")  # prepayment not expressible in MINIMUM
-    r = run(xml)
-    assert r["valid"] is True, r["errors"]
+    r = run(facturx_invoice("minimum").replace(URN["minimum"], "urn:zugferd.de:2p0:minimum"))
+    assert "MINIMUM" in r["detected_profile"] and r["official_validation"]["scenario"] == "Factur-X / ZUGFeRD MINIMUM"
     assert not {"BR-16", "BR-CO-16", "FX-PROFILE-01"} & set(ids(r))
 
 

@@ -142,6 +142,12 @@
       off.appendChild(overall);
       panel.appendChild(off);
     }
+    if (result.identifier_warnings) {
+      var idNote = document.createElement("p");
+      idNote.className = "id-note";
+      idNote.textContent = result.identifier_warnings.note;
+      panel.appendChild(idNote);
+    }
     var issues = (result.errors || []).concat(result.warnings || []);
     var list = document.createElement("ul");
     if (issues.length) {

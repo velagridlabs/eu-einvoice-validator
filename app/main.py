@@ -95,9 +95,9 @@ log = logging.getLogger("einvoice")
 
 VERDICT_SCOPE = (
     "Public Beta. Official CEN EN 16931 and XRechnung XSD + Schematron run for UBL and CII; KSeF FA(2)/FA(3), Facturae "
-    "and Veri*factu get their official XSD plus VelaGrid arithmetic and hash checks; Factur-X / ZUGFeRD get the CII XSD "
-    "and the CEN EN 16931 core rules (not yet the FeRD per-profile Schematron). Everything runs offline from a pinned "
-    "bundle. Verify independently before regulatory submission while field QA of this engine is in progress."
+    "and Veri*factu get their official XSD plus VelaGrid arithmetic and hash checks; Factur-X / ZUGFeRD MINIMUM, BASIC WL, "
+    "BASIC and EXTENDED get the FeRD / FNFE-MPE Factur-X 1.10.0 XSD + Schematron of their profile, and the EN 16931 profile "
+    "the CEN rules. Everything runs offline from a pinned bundle. Verify independently before regulatory submission while field QA of this engine is in progress."
 )
 
 
@@ -383,7 +383,7 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
         description=(
             "Public Beta. XXE-safe, deterministic validation for EN 16931 UBL/CII, XRechnung, ZUGFeRD, Factur-X, "
             "KSeF FA(2)/FA(3), Facturae and Veri*factu. The official XSD and Schematron artefacts (CEN EN 16931 1.3.16, "
-            "XRechnung 3.0.2, KSeF, Facturae and AEAT schemas) run offline from a pinned bundle; every issue names its "
+            "XRechnung 3.0.2, Factur-X 1.10.0 profiles, KSeF, Facturae and AEAT schemas) run offline from a pinned bundle; every issue names its "
             "rule ID, artefact version, XPath and line. While the engine is in field QA a PASS is not a certified "
             "compliance verdict: verify independently before regulatory submission. "
             f"Input limits: {public_limits()['summary']} "
@@ -1062,8 +1062,10 @@ def create_app(*, settings: Settings | None = None, db: Database | None = None,
             "Spanish Facturae and Veri*factu. Exact Decimal VAT math, Veri*factu hash-chain recomputation, and advisory "
             "IBAN / BIC / VAT ID / NIF checksums (warnings, as in the official validators). What runs offline from a "
             "pinned bundle: official CEN EN 16931 1.3.16 and XRechnung 3.0.2 XSD + Schematron for UBL and CII; official "
-            "XSD plus VelaGrid rule checks for KSeF FA(2)/FA(3), Facturae 3.2.x and AEAT Veri*factu; CII D16B XSD plus "
-            "CEN EN 16931 core rules for Factur-X / ZUGFeRD (the FeRD per-profile Schematron is not run yet). "
+            "XSD plus VelaGrid rule checks for KSeF FA(2)/FA(3), Facturae 3.2.x and AEAT Veri*factu; the FeRD / "
+            "FNFE-MPE Factur-X 1.10.0 XSD + Schematron for the Factur-X / ZUGFeRD profiles MINIMUM, BASIC WL, BASIC and "
+            "EXTENDED (the EN 16931 profile uses the CEN rules). Not run: the extra EXTENDED-CTC-FR rules and the Peppol "
+            "BIS Schematron. "
             "While the engine is in field QA a PASS is not a certified compliance verdict: verify independently.",
             "",
             f"Input limits: {public_limits()['summary']}",

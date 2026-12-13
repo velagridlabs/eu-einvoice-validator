@@ -38,7 +38,8 @@ COPY --from=native /libsaxonheap.so /usr/local/lib/libsaxonheap.so
 COPY app /app/app
 
 # Fail the build if the pinned official XSD / Schematron bundle is incomplete, does not compile offline, or runs uncapped.
-RUN python -c "from app import official as o; bad = o.verify_bundle(); assert not bad, bad; e = o.get_engine(); assert e.load(), e.error; assert e.heap_capped, 'Saxon heap cap not applied'; e.close(); print('official bundle', o.bundle_version(), len(e.rule_ids()), 'rules,', round(e.load_ms), 'ms')"
+RUN python -c "from app import official as o; bad = o.verify_bundle(); assert not bad, bad; e = o.get_engine(); assert e.load(), e.error; assert e.heap_capped, 'Saxon heap cap not applied'; e.close(); print('official bundle', o.bundle_version(), len(e.rule_ids()), 'rules,', round(e.load_ms), 'ms')" \
+    && python -c "from app import saxon_heap; from app.limits import ENGINE_HEAP_MB; assert saxon_heap.install(ENGINE_HEAP_MB); from app import official as o; print('Factur-X profiles compiled under the cap:', o.OfficialEngine().compile_facturx())"
 
 RUN mkdir -p /app/data && chown -R appuser:appuser /app/data
 

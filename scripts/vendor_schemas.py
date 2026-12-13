@@ -2,6 +2,7 @@
 
 Usage:
     python -I scripts/vendor_schemas.py <sources_dir> [app/schemas]
+    python -I scripts/vendor_schemas.py <sources_dir> app/schemas --only factur-x   # refresh that folder, keep the rest
 
 <sources_dir> must contain the upstream artefacts exactly as published (see SOURCES below):
 
@@ -10,6 +11,7 @@ Usage:
     facturae/Facturaev3_2.xml Facturaev3_2_1.xml Facturaev3_2_2.xml (facturae.gob.es)
     verifactu/SuministroInformacion.xsd SuministroLR.xsd            (sede.agenciatributaria.gob.es)
     w3c/xmldsig-core-schema.xsd                                     (w3.org)
+    mustang/                                                        (git checkout of ZUGFeRD/mustangproject, commit below)
 
 The only edits made to upstream files are `schemaLocation` rewrites from absolute http(s) URLs to the bundled
 relative copy, so libxml2 never has a reason to touch the network. Every rewrite is recorded in the manifest.
@@ -36,6 +38,20 @@ KOSIT_KEEP = re.compile(
     r"|resources/cii/16b/xsl/EN16931-CII-validation\.xsl"
     r"|resources/xrechnung/3\.0\.2/xsl/XRechnung-(UBL|CII)-validation\.xsl)$"
 )
+# Factur-X / ZUGFeRD profiles with their own FeRD / FNFE-MPE rules. EN 16931 (COMFORT) is not listed: its guideline is
+# the plain EN 16931 URN, which the KoSIT scenario judges with the CEN artefacts.
+FACTURX_PROFILES = ("MINIMUM", "BASIC-WL", "BASIC", "EXTENDED")
+FACTURX_NOTICE = """Factur-X 1.10.0 / ZUGFeRD XML Schemas and Schematron rules (compiled XSLT and code lists)
+
+Published by FeRD (Forum elektronische Rechnung Deutschland) and FNFE-MPE (Forum National de la Facture
+Electronique et des Marches Publics Electroniques).
+Licensed under the Apache License, Version 2.0 (see LICENSE in this folder);
+FeRD terms: https://ferd-net.de/en/ueber-uns/ressourcen-1/veroeffentlichungen/disclaimer-and-rights-of-use-zugferd
+
+Copied unmodified from the Mustang project (Copyright 2014 Jochen Staerk, Apache License 2.0),
+https://github.com/ZUGFeRD/mustangproject, commit 9728e23956a93bf312dfde66aaded2cd415c6484, folders
+validator/src/main/resources/schema/ZF_260 and validator/src/main/resources/xslt/ZF_260.
+"""
 KSEF_BASE_URL = "http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/"
 XMLDSIG_URL = "http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd"
 
@@ -72,6 +88,15 @@ SOURCES = {
         "url": "https://www2.agenciatributaria.gob.es/static_files/common/internet/dep/aplicaciones/es/aeat/tike/cont/ws/ (downloaded 2026-12-11)",
         "licenses": {"all": "Official public schema of the Agencia Estatal de Administración Tributaria; freely published"},
     },
+    "factur-x": {
+        "name": "Factur-X 1.10.0 / ZUGFeRD per-profile XSD and Schematron (MINIMUM, BASIC WL, BASIC, EXTENDED)",
+        "contains": [
+            "Factur-X profile XML Schemas",
+            "Factur-X profile Schematron 1.10.0 (release 2026-12-08, effective 2027-01-04), compiled XSLT + code lists",
+        ],
+        "url": "https://github.com/ZUGFeRD/mustangproject, commit 9728e23956a93bf312dfde66aaded2cd415c6484 (validator resources ZF_260)",
+        "licenses": {"all": "Apache-2.0 (FeRD / FNFE-MPE; redistributed by the Mustang project, Apache-2.0)"},
+    },
     "w3c-xmldsig": {
         "name": "W3C XML Signature core schema (imported by Facturae and Veri*factu)",
         "url": XMLDSIG_URL,
@@ -98,9 +123,32 @@ def rewrite(data: bytes, old: str, new: str, log: list[str]) -> bytes:
     return data
 
 
+def vendor_facturx(src: Path, out: Path, files: dict) -> None:
+    res = src / "mustang/validator/src/main/resources"
+    for profile in FACTURX_PROFILES:
+        for xsd in sorted((res / "schema/ZF_260" / profile).glob("*.xsd")):
+            write(out, f"factur-x/{profile}/{xsd.name}", xsd.read_bytes(), files, "factur-x")
+        for name in (f"FACTUR-X_{profile}.xslt", f"FACTUR-X_{profile}_codedb.xml"):
+            write(out, f"factur-x/{profile}/{name}", (res / "xslt/ZF_260" / name).read_bytes(), files, "factur-x")
+    write(out, "factur-x/LICENSE", (src / "mustang/LICENSE").read_bytes(), files, "factur-x")
+    write(out, "factur-x/NOTICE", FACTURX_NOTICE.encode(), files, "factur-x")
+
+
+def refresh_facturx(src: Path, out: Path) -> None:
+    """Rebuild factur-x/ only; every other file and its manifest entry stays as it is."""
+    old = json.loads((out / "SCHEMA_MANIFEST.json").read_text(encoding="utf-8"))
+    files = {rel: meta for rel, meta in old["files"].items() if meta["source"] != "factur-x"}
+    shutil.rmtree(out / "factur-x", ignore_errors=True)
+    vendor_facturx(src, out, files)
+    write_manifest(out, files, {k: v["upstream_sha256"] for k, v in old["sources"].items() if v.get("upstream_sha256")})
+
+
 def main() -> None:
     src = Path(sys.argv[1])
     out = Path(sys.argv[2] if len(sys.argv) > 2 else "app/schemas")
+    if sys.argv[3:] == ["--only", "factur-x"]:
+        refresh_facturx(src, out)
+        return
     if out.exists():
         for child in out.iterdir():
             if child.is_dir():
@@ -139,18 +187,24 @@ def main() -> None:
         data = rewrite((src / "verifactu" / name).read_bytes(), XMLDSIG_URL, "xmldsig-core-schema.xsd", log)
         write(out, f"verifactu/{name}", data, files, "verifactu", log)
 
+    vendor_facturx(src, out, files)
+    write_manifest(out, files, upstream)
+
+
+def write_manifest(out: Path, files: dict[str, dict], upstream: dict[str, str]) -> None:
     manifest = {
         "bundle": "EuroInvoice Shield offline official validation bundle",
-        "bundle_version": "2026-12-11",
+        "bundle_version": "2026-12-12",
         "engine": {
             "xsd": "lxml / libxml2 XMLSchema (XSD 1.0), no_network, DTD/entities forbidden",
-            "schematron": "Saxon-HE (saxonche) running the officially compiled SchXslt XSLT 2.0 stylesheets",
+            "schematron": "Saxon-HE (saxonche) running the officially compiled XSLT 2.0 stylesheets",
         },
         "profiles": {
             "en16931": "CEN EN 16931 validation artefacts 1.3.16",
             "xrechnung": "XRechnung 3.0.2 Schematron 2.6.0 (KoSIT configuration 2026-08-31)",
             "ubl": "OASIS UBL 2.1",
             "cii": "UN/CEFACT CII D16B",
+            "facturx": "Factur-X 1.10.0 / ZUGFeRD: MINIMUM, BASIC WL, BASIC, EXTENDED",
             "ksef": "KSeF FA(2) 1-0E, FA(3) 1-0E",
             "facturae": "Facturae 3.2 / 3.2.1 / 3.2.2",
             "verifactu": "AEAT Veri*factu SuministroLR (2026-12-11 download)",

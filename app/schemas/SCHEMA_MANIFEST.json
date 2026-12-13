@@ -1,15 +1,16 @@
 {
   "bundle": "EuroInvoice Shield offline official validation bundle",
-  "bundle_version": "2026-12-11",
+  "bundle_version": "2026-12-12",
   "engine": {
     "xsd": "lxml / libxml2 XMLSchema (XSD 1.0), no_network, DTD/entities forbidden",
-    "schematron": "Saxon-HE (saxonche) running the officially compiled SchXslt XSLT 2.0 stylesheets"
+    "schematron": "Saxon-HE (saxonche) running the officially compiled XSLT 2.0 stylesheets"
   },
   "profiles": {
     "en16931": "CEN EN 16931 validation artefacts 1.3.16",
     "xrechnung": "XRechnung 3.0.2 Schematron 2.6.0 (KoSIT configuration 2026-08-31)",
     "ubl": "OASIS UBL 2.1",
     "cii": "UN/CEFACT CII D16B",
+    "facturx": "Factur-X 1.10.0 / ZUGFeRD: MINIMUM, BASIC WL, BASIC, EXTENDED",
     "ksef": "KSeF FA(2) 1-0E, FA(3) 1-0E",
     "facturae": "Facturae 3.2 / 3.2.1 / 3.2.2",
     "verifactu": "AEAT Veri*factu SuministroLR (2026-12-11 download)"
@@ -54,6 +55,17 @@
         "all": "Official public schema of the Agencia Estatal de Administración Tributaria; freely published"
       }
     },
+    "factur-x": {
+      "name": "Factur-X 1.10.0 / ZUGFeRD per-profile XSD and Schematron (MINIMUM, BASIC WL, BASIC, EXTENDED)",
+      "contains": [
+        "Factur-X profile XML Schemas",
+        "Factur-X profile Schematron 1.10.0 (release 2026-12-08, effective 2027-01-04), compiled XSLT + code lists"
+      ],
+      "url": "https://github.com/ZUGFeRD/mustangproject, commit 9728e23956a93bf312dfde66aaded2cd415c6484 (validator resources ZF_260)",
+      "licenses": {
+        "all": "Apache-2.0 (FeRD / FNFE-MPE; redistributed by the Mustang project, Apache-2.0)"
+      }
+    },
     "w3c-xmldsig": {
       "name": "W3C XML Signature core schema (imported by Facturae and Veri*factu)",
       "url": "http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd",
@@ -63,6 +75,136 @@
     }
   },
   "files": {
+    "factur-x/BASIC-WL/FACTUR-X_BASIC-WL.xslt": {
+      "sha256": "938db9d82db02af15626a25196ddce665488aaed203993a1427f947e94dc03c2",
+      "bytes": 368860,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC-WL/FACTUR-X_BASIC-WL_codedb.xml": {
+      "sha256": "a718bf048a47e962398ba4aad07c964593197d2057830279e89c1a86896afa88",
+      "bytes": 71878,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC-WL/Factur-X_BASICWL.xsd": {
+      "sha256": "bd1b16fa8351165f1d9bb60b1d34fe45cb1acada22cb0f539e03e15e71a43281",
+      "bytes": 1605,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC-WL/Factur-X_BASICWL_urn_un_unece_uncefact_data_standard_QualifiedDataType_100.xsd": {
+      "sha256": "5d72dd3f0df511b2994ea41b199685f9cc538e9ce57d50c84d21988fe1455c6e",
+      "bytes": 3115,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC-WL/Factur-X_BASICWL_urn_un_unece_uncefact_data_standard_ReusableAggregateBusinessInformationEntity_100.xsd": {
+      "sha256": "d90668479139ad340030b542dec44dbb211ec96032fa447581a0551abd8e7ff0",
+      "bytes": 10855,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC-WL/Factur-X_BASICWL_urn_un_unece_uncefact_data_standard_UnqualifiedDataType_100.xsd": {
+      "sha256": "4941733b48a710e13d24e7ddf083054723d754493d85eade3f7aa48e4da72b4a",
+      "bytes": 2010,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC/FACTUR-X_BASIC.xslt": {
+      "sha256": "21f82dc11e24a7580d1d07c20d47d866719d786efcd3cd483d296273d7fba05d",
+      "bytes": 547535,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC/FACTUR-X_BASIC_codedb.xml": {
+      "sha256": "3ccec3d440cd5ccb8727d62895ba3ce2c5e6ec9a7ae5aab7e98a927bb877091c",
+      "bytes": 152732,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC/Factur-X_BASIC.xsd": {
+      "sha256": "53186c3cd1869ea7bb2866a2a9b753a62d4744d2de01b8b3f9caddbf4be03ee3",
+      "bytes": 1599,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC/Factur-X_BASIC_urn_un_unece_uncefact_data_standard_QualifiedDataType_100.xsd": {
+      "sha256": "5d72dd3f0df511b2994ea41b199685f9cc538e9ce57d50c84d21988fe1455c6e",
+      "bytes": 3115,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC/Factur-X_BASIC_urn_un_unece_uncefact_data_standard_ReusableAggregateBusinessInformationEntity_100.xsd": {
+      "sha256": "a769c2bd000d5fe34e40266e1447a4b5e0a4ef15fe436eabb10ee7bb0c3cd0dc",
+      "bytes": 13501,
+      "source": "factur-x"
+    },
+    "factur-x/BASIC/Factur-X_BASIC_urn_un_unece_uncefact_data_standard_UnqualifiedDataType_100.xsd": {
+      "sha256": "0af0317f56fbc6bc4e110ea58627a86b15ddbf45d024501503b946948b8fd3a7",
+      "bytes": 2459,
+      "source": "factur-x"
+    },
+    "factur-x/EXTENDED/FACTUR-X_EXTENDED.xslt": {
+      "sha256": "9649cdf648f4102c2f2eb1e2496fe3a85efc1a078e9667133989d0736a53e31c",
+      "bytes": 1930664,
+      "source": "factur-x"
+    },
+    "factur-x/EXTENDED/FACTUR-X_EXTENDED_codedb.xml": {
+      "sha256": "72f7acfccbf484b0f3efc1f884384309250e975fec2312a921d07299a904288a",
+      "bytes": 271754,
+      "source": "factur-x"
+    },
+    "factur-x/EXTENDED/Factur-X_EXTENDED.xsd": {
+      "sha256": "44a8f9f92a76e796d82867effd765af58c1d74d2e199e467f125934b2ee9ff58",
+      "bytes": 1608,
+      "source": "factur-x"
+    },
+    "factur-x/EXTENDED/Factur-X_EXTENDED_urn_un_unece_uncefact_data_standard_QualifiedDataType_100.xsd": {
+      "sha256": "3c8f1ef3fcc277e86733d6f2ad25be321b4ab00c7a152bc02a6bd1df1292ffde",
+      "bytes": 5508,
+      "source": "factur-x"
+    },
+    "factur-x/EXTENDED/Factur-X_EXTENDED_urn_un_unece_uncefact_data_standard_ReusableAggregateBusinessInformationEntity_100.xsd": {
+      "sha256": "b326e1ddb02ec392ce72f7ab4845ea83c26259a3753e75fc60c343f8265c8934",
+      "bytes": 30345,
+      "source": "factur-x"
+    },
+    "factur-x/EXTENDED/Factur-X_EXTENDED_urn_un_unece_uncefact_data_standard_UnqualifiedDataType_100.xsd": {
+      "sha256": "950ff09e68232b8b7fb2aa126ed5f249ac39bf4b62c8ec8ccb2240cb4e494e69",
+      "bytes": 4179,
+      "source": "factur-x"
+    },
+    "factur-x/LICENSE": {
+      "sha256": "ba98dd76bda1e82034791438bb931145f85e5db3975852a015344ad5990fa21b",
+      "bytes": 18096,
+      "source": "factur-x"
+    },
+    "factur-x/MINIMUM/FACTUR-X_MINIMUM.xslt": {
+      "sha256": "cb7822384763e567c89866d4ee21fd78274daf7626610d2741c43e0c70a4876c",
+      "bytes": 73514,
+      "source": "factur-x"
+    },
+    "factur-x/MINIMUM/FACTUR-X_MINIMUM_codedb.xml": {
+      "sha256": "e72aa72b4ffaa968032e7d23153780da1c50872f7d643f84f53458d506367853",
+      "bytes": 34424,
+      "source": "factur-x"
+    },
+    "factur-x/MINIMUM/Factur-X_MINIMUM.xsd": {
+      "sha256": "7330907bb3e044c1fbb5e3a5dd9daafa59366874b9d0ca16d77fab27fe140416",
+      "bytes": 1605,
+      "source": "factur-x"
+    },
+    "factur-x/MINIMUM/Factur-X_MINIMUM_urn_un_unece_uncefact_data_standard_QualifiedDataType_100.xsd": {
+      "sha256": "c65c4929cb6f51d59aec498851a9026f0a915555555b1c3e5eafd99f191be5f5",
+      "bytes": 1107,
+      "source": "factur-x"
+    },
+    "factur-x/MINIMUM/Factur-X_MINIMUM_urn_un_unece_uncefact_data_standard_ReusableAggregateBusinessInformationEntity_100.xsd": {
+      "sha256": "47a62c14fd7c28bc5eef54e14c06e5b07bda2892421b9467f904b96d53a551ea",
+      "bytes": 4376,
+      "source": "factur-x"
+    },
+    "factur-x/MINIMUM/Factur-X_MINIMUM_urn_un_unece_uncefact_data_standard_UnqualifiedDataType_100.xsd": {
+      "sha256": "786a0464b95bd2869eead66373647b43e4f9f3ecf051c3b22f27b77c53c6b8fe",
+      "bytes": 1577,
+      "source": "factur-x"
+    },
+    "factur-x/NOTICE": {
+      "sha256": "057db2177e3abefafdb9e391b2a2c32ed6c1c76ee3cade214274a0310fdf0a78",
+      "bytes": 724,
+      "source": "factur-x"
+    },
     "facturae/Facturaev3_2.xsd": {
       "sha256": "97817decb7411f13e73f6d251a8b2dd7052e665eb32b680b9101a60f2a58d7a4",
       "bytes": 177335,

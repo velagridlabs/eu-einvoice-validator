@@ -325,7 +325,8 @@ def test_repeated_warnings_cannot_hide_a_later_error():
     svrl = (f"<svrl:schematron-output {ns}>" + finding.format("W-1", "warning", "W-1") * 900
             + finding.format("E-1", "fatal", "E-1") * 900 + "</svrl:schematron-output>")
     engine = official.OfficialEngine()
-    engine._sheet = lambda location: SimpleNamespace(transform_to_string=lambda xdm_node: svrl)
+    engine._sheet = lambda location: SimpleNamespace(
+        transform_to_file=lambda xdm_node, output_file: Path(output_file).write_text(svrl, encoding="utf-8"))
     report = official.OfficialReport("passed")
     art = official.Artefact("schematron", "test", "1", "x.xsl")
     engine._run_schematron(art, None, etree.fromstring("<x/>"), {}, report)
@@ -431,7 +432,9 @@ def test_no_blanket_schematron_claim_for_facturx_ksef_verifactu(client):
         assert "Official XSD + Schematron for XRechnung, Factur-X" not in text
         assert "Official XSD &amp; Schematron for XRechnung, Factur-X" not in text
     llms = client.get("/llms.txt").text
-    assert "FeRD per-profile Schematron is not run yet" in llms
+    # T-056: the FeRD profile rules run now, so the claim names the profiles covered and what still is not.
+    assert "Schematron for the Factur-X / ZUGFeRD profiles MINIMUM, BASIC WL, BASIC and EXTENDED" in llms
+    assert "Not run: the extra EXTENDED-CTC-FR rules and the Peppol BIS Schematron" in llms
     assert "official XSD plus VelaGrid rule checks for KSeF FA(2)/FA(3)" in llms
 
 

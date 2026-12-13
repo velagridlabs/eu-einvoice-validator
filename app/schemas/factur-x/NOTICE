@@ -1,0 +1,10 @@
+Factur-X 1.10.0 / ZUGFeRD XML Schemas and Schematron rules (compiled XSLT and code lists)
+
+Published by FeRD (Forum elektronische Rechnung Deutschland) and FNFE-MPE (Forum National de la Facture
+Electronique et des Marches Publics Electroniques).
+Licensed under the Apache License, Version 2.0 (see LICENSE in this folder);
+FeRD terms: https://ferd-net.de/en/ueber-uns/ressourcen-1/veroeffentlichungen/disclaimer-and-rights-of-use-zugferd
+
+Copied unmodified from the Mustang project (Copyright 2014 Jochen Staerk, Apache License 2.0),
+https://github.com/ZUGFeRD/mustangproject, commit 9728e23956a93bf312dfde66aaded2cd415c6484, folders
+validator/src/main/resources/schema/ZF_260 and validator/src/main/resources/xslt/ZF_260.

@@ -5,8 +5,9 @@
 > * **EN 16931 UBL / CII and XRechnung 3.0:** official CEN EN 16931 1.3.16 and KoSIT XRechnung 3.0.2 XSD + Schematron.
 > * **KSeF FA(2) / FA(3), Facturae 3.2.x, AEAT Veri*factu:** official XSD plus VelaGrid rule checks (sums, NIP / NIF,
 >   Veri*factu Huella).
-> * **Factur-X / ZUGFeRD:** CII D16B XSD and CEN EN 16931 core rules plus VelaGrid checks. The FeRD per-profile
->   Schematron (MINIMUM, BASIC WL, EXTENDED) is not run yet.
+> * **Factur-X / ZUGFeRD:** the FeRD / FNFE-MPE Factur-X 1.10.0 XSD + Schematron of the document's profile (MINIMUM,
+>   BASIC WL, BASIC, EXTENDED); the EN 16931 profile gets the CEN rules. Not run: the extra EXTENDED-CTC-FR rules
+>   (XP Z12-012) and the Peppol BIS Schematron.
 >
 > A `PASS` is not a certified compliance verdict: verify independently before regulatory submission.
 
@@ -27,12 +28,15 @@ Layered verdict for every XML (and the XML extracted from a PDF):
      2026-08-31): XRechnung UBL/CII and Peppol/EN 16931 documents get the UBL 2.1 / CII D16B XSD, the CEN EN 16931
      Schematron 1.3.16 and, for XRechnung, the KoSIT XRechnung Schematron 2.6.0, with the configuration's
      `customLevel` overrides (e.g. `BR-CL-23` is a warning in XRechnung). Other EN 16931 UBL/CII documents use the CEN
-     core scenario; Factur-X MINIMUM / BASIC WL get the CII XSD only (no CEN Schematron applies to them).
+     core scenario.
    * National schemas (XSD only; the arithmetic and identifier rules are VelaGrid checks): KSeF FA(2) 1-0E /
      FA(3) 1-0E, Facturae 3.2 / 3.2.1 / 3.2.2, AEAT Veri*factu (`SuministroInformacion` / `SuministroLR`, SOAP
      envelopes unwrapped).
-   * Factur-X / ZUGFeRD profile files are judged by the CII D16B XSD and the CEN core Schematron, not yet by the
-     official FeRD per-profile XSD + Schematron.
+   * Factur-X / ZUGFeRD MINIMUM, BASIC WL, BASIC and EXTENDED files (picked by their guideline URN, BT-24, including
+     the ZUGFeRD 2.0 spellings) get the official Factur-X 1.10.0 XSD + Schematron of their profile
+     ([`app/schemas/factur-x/`](app/schemas/factur-x)). The profile stylesheets compile on first use and share the
+     160 MiB worker heap: EXTENDED is never kept beside the UBL stylesheets, and a large Factur-X document runs with
+     its profile alone. The EN 16931 profile uses the plain EN 16931 URN, so the KoSIT EN 16931 scenario judges it.
    * As in KoSIT, Schematron runs only on schema-valid documents. XSD errors are `XSD-01` (structure) / `XSD-02`
      (value or code list); Schematron `fatal`/`error` → error, `warning` → warning.
 2. **VelaGrid layer**: exact `Decimal` arithmetic, Veri*factu Huella recomputation, national checks and advisory
@@ -110,6 +114,13 @@ overall 91 % (T-039: 81 %); schema / code-list defects detected and rejected 44/
 XML accepted 263/268; mutants detected 170/208 (T-039: 126). The remaining valid-file rejects are the VelaGrid sum
 checks on Facturae / Veri*factu sample files whose totals do not add up.
 
+Fresh 2026-12-11 holdout (n = 395, seed 20261211, official-validator truth, local re-score with
+[`scripts/rescore_holdout.py`](scripts/rescore_holdout.py), T-056): 385/395 correct, false accepts **0/188** (before
+T-056: 8), false rejects 10/207 (before: 31). The 10: four KSeF NIP-checksum mutants (`KSEF-NIP-01/02` stay errors,
+see the rule pages), three Veri*factu NIF mutants whose `Huella` no longer matches (`VF-HASH-02`, correct), two inputs
+over the 4 MiB / 2,500-line limit (`XML-SIZE-01`) and one Facturae sample whose `InvoiceTotal` (2000.00) leaves out
+its 420.00 VAT (`ES-SUM-01`). Details: [`reports/tasks/T-056-report.md`](reports/tasks/T-056-report.md).
+
 ## Security model
 - All XML is parsed with `defusedxml` (`forbid_dtd=True, forbid_entities=True, forbid_external=True`).
 - XML > 4 MiB or > 100,000 markup tags → `413 XML-SIZE-01`; more than 2,500 invoice lines → `413 XML-SIZE-02`
@@ -147,10 +158,13 @@ Measured on 2026-12-12 in the production image (`--memory=512m --memory-swap=512
 | Saturation, 120 s + bursts: the above plus a 4.7 MB PDF, 2 clients per heavy shape, then 30 near-limit and 20 HH-014 requests at once | `200` / `413`; 10 of the 30-burst `503 SRV-BUSY-01` | 411 MiB |
 | Hostile, 240 s: every client sends a worst case (1,700 lines breaking ~12 rules each, VAT rows × lines, 2,490-line CII, errors on every line) | `200` reports, `413 XML-SIZE-03` for budget overruns, `503 SRV-BUSY-01` when full | 441 MiB |
 | 30 × in a row the 957 KB invoice that OOM-killed the old image on its third request | 30 × `200` | 390 MiB |
+| T-056, 2026-12-15: warm-up on every Factur-X profile, then 2,500-line EXTENDED / BASIC invoices that break rules on every line, a valid 2,500-line EXTENDED, a 2,400-line rule-breaking UBL and a 4 MB attachment invoice, one by one and then 5 at once, twice | all `200` with a full report (EXTENDED 3–5 s alone, up to 18 s queued) | 481 MiB |
 
 Every run: 0 OOM events (`memory.events`), `RestartCount` 0, `OOMKilled` false, health 200 afterwards; the 608-file
 field-benchmark corpus re-scores identically to the previous engine. Single requests, warm: small XRechnung p50 5 ms,
 Factur-X PDF 100 ms, 4 MiB attachment invoice 250 ms, valid 2,500-line UBL 0.8 s, HH-014 `413` in 3 ms.
+Factur-X profile stylesheets compile on first use (2-line invoice, first request: MINIMUM / BASIC WL ~0.1 s, BASIC
+0.3 s, EXTENDED 0.7 s).
 
 ## Factur-X / ZUGFeRD PDF/A-3 (`POST /api/v1/validate-pdf`)
 Upload a hybrid PDF as multipart `file` (optional `profile`, default `auto`) or as a raw `application/pdf` body.

@@ -1,6 +1,6 @@
 # T-056 — Factur-X / ZUGFeRD FeRD profile rules, ES / KSeF / date fixes
 
-Branch `Kkordik/t056-einv-ferd-profiles`, rebased on `origin/main` `acac7c8` (T-060 Spain and Poland mandate dates kept
+Branch `t056-einv-ferd-profiles`, rebased on `origin/main` `acac7c8` (T-060 Spain and Poland mandate dates kept
 as they are on main). Run 46, 15 Dec 2026. Not deployed: VelaGrid QA & Ship does the release.
 
 ## What changed
